@@ -1,6 +1,6 @@
-From 8331b2565102c9a9cc0f7f7864d9208b7f048aac Mon Sep 17 00:00:00 2001
+From 85905620883495050e9cd4d001a4092a89b77fbe Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 16:42:56 +0300
+Date: Tue, 15 Dec 2026 16:43:12 +0300
 Subject: [PATCH] net: cortina: back off on a stalled shared TX ring
 
 Report a missing completion after five seconds, switch to slow
@@ -10,8 +10,8 @@ polling rate on both TX and RX.
 
 Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 ---
- drivers/net/ethernet/cortina/cs752x_ne.c | 32 ++++++++++++++++++++----
- 1 file changed, 27 insertions(+), 5 deletions(-)
+ drivers/net/ethernet/cortina/cs752x_ne.c | 35 +++++++++++++++++++-----
+ 1 file changed, 28 insertions(+), 7 deletions(-)
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
@@ -21,9 +21,9 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  #include <linux/hrtimer.h>
 +#include <linux/jiffies.h>
  #include <linux/ethtool.h>
+ #include <linux/if_vlan.h>
  #include <linux/interrupt.h>
- #include <linux/io.h>
-@@ -250,6 +251,8 @@ struct cs_ne_txq {
+@@ -261,6 +262,8 @@ struct cs_ne_txq {
  	bool stopping;
  	/* Terminal cleanup, unlike last-port close, also stops completion polls. */
  	bool poll_stopping;
@@ -32,7 +32,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	bool slow_poll;
  	bool fault;
  };
-@@ -985,6 +988,16 @@ static void cs_ne_tx_consume(struct sk_b
+@@ -1003,6 +1006,16 @@ static void cs_ne_tx_consume(struct sk_b
  		dev_consume_skb_any(skb);
  }
  
@@ -49,7 +49,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  static void cs_ne_tx_complete(struct cs_ne *ne, struct sk_buff_head *completed)
  {
  	struct cs_ne_txq *txq = &ne->txq;
-@@ -1022,6 +1035,8 @@ static void cs_ne_tx_complete(struct cs_
+@@ -1040,6 +1053,8 @@ static void cs_ne_tx_complete(struct cs_
  		tail = (tail + 1) & (CS_NE_TX_DESC_NUM - 1);
  	}
  	if (count) {
@@ -58,7 +58,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  		WRITE_ONCE(txq->tail, tail);
  		WRITE_ONCE(txq->retired, txq->retired + count);
  	}
-@@ -1048,11 +1063,16 @@ static void cs_ne_tx_arm_timer(struct cs
+@@ -1066,11 +1081,16 @@ static void cs_ne_tx_arm_timer(struct cs
  	if (txq->tail == txq->head)
  		return;
  
@@ -78,7 +78,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	hrtimer_start(&txq->timer,
  		      us_to_ktime(txq->slow_poll ? CS_NE_TX_STOP_TIMER_US : CS_NE_TX_TIMER_US),
  		      HRTIMER_MODE_REL_SOFT);
-@@ -1524,8 +1544,7 @@ static netdev_tx_t cs_ne_start_xmit(stru
+@@ -1552,8 +1572,7 @@ static netdev_tx_t cs_ne_start_xmit(stru
  	}
  	skb_tx_timestamp(skb);
  	dma_wmb();
@@ -88,7 +88,17 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  
  	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
  		cs_ne_tx_stop_all(ne);
-@@ -1687,6 +1706,9 @@ static int cs_ne_open(struct net_device
+@@ -1652,8 +1671,7 @@ int cs7542_ne_wfo_xmit(struct net_device
+ 		      skb->len, skb->len, true, true);
+ 	dma_wmb();
+ 	head = (head + 1) & (CS_NE_TX_DESC_NUM - 1);
+-	WRITE_ONCE(txq->head, head);
+-	writel(head, ne->dma + DMA_LSO_TXQ_WPTR(0));
++	cs_ne_tx_submit(ne, head);
+ 	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
+ 		cs_ne_tx_stop_all(ne);
+ 	cs_ne_tx_arm_timer(txq);
+@@ -1802,6 +1820,9 @@ static int cs_ne_open(struct net_device
  	u32 wr;
  	int ret;
  

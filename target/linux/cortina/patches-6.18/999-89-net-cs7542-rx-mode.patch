@@ -1,6 +1,6 @@
-From 0657c6c732a3288cdf70b0cfe2c212643c8f99be Mon Sep 17 00:00:00 2001
+From a246c198985bc7f7fecb725cbd845434ee245a91 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Wed, 16 Dec 2026 05:35:23 +0300
+Date: Wed, 16 Dec 2026 05:35:46 +0300
 Subject: [PATCH] net: cortina: support static multicast entries and report TX
  timestamps
 
@@ -15,7 +15,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -1898,13 +1898,22 @@ static void cs_ne_get_pauseparam(struct
+@@ -2013,6 +2013,7 @@ static void cs_ne_get_pauseparam(struct
  }
  
  static const struct ethtool_ops cs_ne_ethtool_ops = {
@@ -23,8 +23,9 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	.get_pauseparam = cs_ne_get_pauseparam,
  	.get_link = ethtool_op_get_link,
  	.get_link_ksettings = cs_ne_get_link_ksettings,
- 	.set_link_ksettings = cs_ne_set_link_ksettings,
- };
+@@ -2042,7 +2043,15 @@ static struct attribute *cs_live_attrs[]
+ static const struct attribute_group cs_live_group = { .attrs = cs_live_attrs };
+ #endif
  
 +static void cs_ne_set_rx_mode(struct net_device *ndev,
 +			      struct netdev_hw_addr_list *uc,
@@ -35,6 +36,6 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 +
  static const struct net_device_ops cs_ne_netdev_ops = {
 +	.ndo_set_rx_mode_async = cs_ne_set_rx_mode,
- 	.ndo_open = cs_ne_open,
- 	.ndo_stop = cs_ne_stop,
- 	.ndo_start_xmit = cs_ne_start_xmit,
+ #ifdef CONFIG_CS7542_FT_LIVE_BRIDGE
+ 	.ndo_setup_tc = cs_ne_live_setup_tc,
+ #endif

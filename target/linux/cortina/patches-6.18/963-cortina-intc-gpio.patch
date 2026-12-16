@@ -1,6 +1,6 @@
-From c6d8d212f59714cc1bf6779f71ad743e0d046a1a Mon Sep 17 00:00:00 2001
+From 81782aa6aa715f0d03ad6e9a3379fd37875bd402 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Mon, 14 Dec 2026 18:07:43 +0300
+Date: Mon, 14 Dec 2026 18:07:48 +0300
 Subject: [PATCH] irqchip: cortina: request dedicated parents during domain
  setup
 

@@ -1,6 +1,6 @@
-From 61958a09667382bd0a46ed2aff42a801d121227b Mon Sep 17 00:00:00 2001
+From a4e03cdba55f56267612321e8d700590af0cb634 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 16:42:55 +0300
+Date: Tue, 15 Dec 2026 16:43:11 +0300
 Subject: [PATCH] net: cortina: drain TX before waiting for port references
 
 Unregister the ports together under RTNL. Quiesce hardware and
@@ -9,12 +9,39 @@ references held by pending skbs. Destroy phylink outside RTNL.
 
 Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 ---
- drivers/net/ethernet/cortina/cs752x_ne.c | 18 +++++++++++++++++-
- 1 file changed, 17 insertions(+), 1 deletion(-)
+ drivers/net/ethernet/cortina/cs752x_ne.c | 34 +++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 4 deletions(-)
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -2151,14 +2151,30 @@ static void cs_ne_hw_cleanup(void *data)
+@@ -2008,10 +2008,8 @@ static const struct net_device_ops cs_ne
+ 	.ndo_eth_ioctl = cs_ne_eth_ioctl,
+ };
+ 
+-static void cs_ne_port_cleanup(void *data)
++static void cs_ne_port_quiesce(struct cs_ne_port *port)
+ {
+-	struct cs_ne_port *port = data;
+-
+ #ifdef CONFIG_CS7542_FE_LIVE_OWNER
+ 	cs7542_fe_live_unbind(port->ne->fe_live, port->ndev, port->id);
+ #endif
+@@ -2024,6 +2022,14 @@ static void cs_ne_port_cleanup(void *dat
+ 		dev_err(port->ne->dev,
+ 			"live provider withdrawal uncertain; retained module pin\n");
+ #endif
++}
++
++static void cs_ne_port_cleanup(void *data)
++{
++	struct cs_ne_port *port = data;
++
++	if (!port->ne->hw_cleanup_done)
++		cs_ne_port_quiesce(port);
+ 	if (port->registered)
+ 		unregister_netdev(port->ndev);
+ 	hrtimer_cancel(&port->rx_retry);
+@@ -2340,14 +2346,34 @@ static void cs_ne_hw_cleanup(void *data)
  static void cs_ne_remove(struct platform_device *pdev)
  {
  	struct cs_ne *ne = platform_get_drvdata(pdev);
@@ -23,6 +50,11 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  
  	if (!ne || ne->hw_cleanup_done)
  		return;
++
+ 	for (i = 0; i < CS_NE_PORTS; i++)
+ 		if (ne->ports[i])
+-			devm_release_action(ne->dev, cs_ne_port_cleanup, ne->ports[i]);
++			cs_ne_port_quiesce(ne->ports[i]);
 +
 +	/* Release pending skbs before rtnl_unlock() waits for netdev refs. */
 +	rtnl_lock();
@@ -35,14 +67,13 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 +		port->registered = false;
 +	}
 +	unregister_netdevice_many(&unregister);
-+	devm_release_action(ne->dev, cs_ne_hw_cleanup, ne);
+ 	devm_release_action(ne->dev, cs_ne_hw_cleanup, ne);
 +	rtnl_unlock();
 +
 +	/* phylink_destroy() can take RTNL. */
- 	for (i = 0; i < CS_NE_PORTS; i++)
- 		if (ne->ports[i])
- 			devm_release_action(ne->dev, cs_ne_port_cleanup, ne->ports[i]);
--	devm_release_action(ne->dev, cs_ne_hw_cleanup, ne);
++	for (i = 0; i < CS_NE_PORTS; i++)
++		if (ne->ports[i])
++			devm_release_action(ne->dev, cs_ne_port_cleanup, ne->ports[i]);
  	platform_set_drvdata(pdev, NULL);
  }
  

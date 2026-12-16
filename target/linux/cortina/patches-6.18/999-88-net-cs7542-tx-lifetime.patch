@@ -1,6 +1,6 @@
-From bdb954dbbeafe6a45d25934522acb450f24b9254 Mon Sep 17 00:00:00 2001
+From ef8bc54b5780f38032cc1262cf0c6744f4a7882f Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Wed, 16 Dec 2026 05:35:23 +0300
+Date: Wed, 16 Dec 2026 05:35:45 +0300
 Subject: [PATCH] net: cortina: finish per-port TX before accepting new frames
 
 Orphan user-backed fragments before mapping them. During final
@@ -13,12 +13,12 @@ in-flight transmission on each port sharing the ring.
 
 Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 ---
- drivers/net/ethernet/cortina/cs752x_ne.c | 50 +++++++++++++++---------
- 1 file changed, 31 insertions(+), 19 deletions(-)
+ drivers/net/ethernet/cortina/cs752x_ne.c | 57 +++++++++++++++---------
+ 1 file changed, 35 insertions(+), 22 deletions(-)
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -45,6 +45,8 @@
+@@ -56,6 +56,8 @@
  #define CS_NE_TX_DESC_ORDER		10
  #define CS_NE_TX_DESC_NUM		BIT(CS_NE_TX_DESC_ORDER)
  #define CS_NE_TX_MAX_FRAGS		16
@@ -27,7 +27,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  #define CS_NE_TX_TIMER_US		200
  #define CS_NE_TX_STOP_TIMER_US		100000
  #define CS_NE_TX_REAP_THRESH		(CS_NE_TX_DESC_NUM / 4)
-@@ -241,8 +243,6 @@ struct cs_ne_txq {
+@@ -252,8 +254,6 @@ struct cs_ne_txq {
  	struct cs_ne_tx_buf bufs[CS_NE_TX_DESC_NUM];
  	u16 head;
  	u16 tail;
@@ -36,7 +36,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	/* Serializes shared TX ring ownership and all port queue state. */
  	spinlock_t lock;
  	struct hrtimer timer;
-@@ -285,6 +285,8 @@ struct cs_ne_port {
+@@ -300,6 +300,8 @@ struct cs_ne_port {
  	 * netif_running() is already true while ndo_open() can still fail.
  	 */
  	bool opened;
@@ -45,7 +45,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	bool registered;
  };
  
-@@ -992,10 +994,13 @@ static void cs_ne_tx_consume(struct sk_b
+@@ -1010,10 +1012,13 @@ static void cs_ne_tx_consume(struct sk_b
  		dev_consume_skb_any(skb);
  }
  
@@ -60,7 +60,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	if (txq->head == txq->tail)
  		txq->last_progress = jiffies;
  	WRITE_ONCE(txq->head, head);
-@@ -1030,9 +1035,11 @@ static void cs_ne_tx_complete(struct cs_
+@@ -1048,9 +1053,11 @@ static void cs_ne_tx_complete(struct cs_
  			buf->len = 0;
  		}
  		if (buf->skb) {
@@ -74,7 +74,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  			__skb_queue_tail(completed, buf->skb);
  			buf->skb = NULL;
  		}
-@@ -1042,11 +1049,10 @@ static void cs_ne_tx_complete(struct cs_
+@@ -1060,11 +1067,10 @@ static void cs_ne_tx_complete(struct cs_
  		txq->last_progress = jiffies;
  		txq->stalled = false;
  		WRITE_ONCE(txq->tail, tail);
@@ -87,7 +87,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  		return;
  	for (i = 0; i < CS_NE_PORTS; i++)
  		if (ne->ports[i] && READ_ONCE(ne->ports[i]->opened) &&
-@@ -1504,6 +1510,10 @@ static netdev_tx_t cs_ne_start_xmit(stru
+@@ -1532,6 +1538,10 @@ static netdev_tx_t cs_ne_start_xmit(stru
  	if (unlikely(skb->len > CS_NE_MAX_PKT_LEN))
  		goto drop;
  
@@ -98,7 +98,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	total = skb->len;
  	if (cs_ne_can_scatter(skb)) {
  		nfrags = skb_shinfo(skb)->nr_frags;
-@@ -1548,9 +1558,9 @@ static netdev_tx_t cs_ne_start_xmit(stru
+@@ -1576,9 +1586,9 @@ static netdev_tx_t cs_ne_start_xmit(stru
  	}
  	skb_tx_timestamp(skb);
  	dma_wmb();
@@ -110,7 +110,34 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  		cs_ne_tx_stop_all(ne);
  	cs_ne_tx_arm_timer(txq);
  	spin_unlock(&txq->lock);
-@@ -1719,6 +1729,9 @@ static int cs_ne_open(struct net_device
+@@ -1653,7 +1663,7 @@ int cs7542_ne_wfo_xmit(struct net_device
+ 	if (!READ_ONCE(port->opened) || txq->stopping || txq->poll_stopping || txq->fault)
+ 		goto unlock;
+ 	/* Leave reclamation to NAPI and the timer outside wfo_tx_lock. */
+-	if (cs_ne_tx_free(txq) < 2)
++	if (cs_ne_tx_free(txq) <= CS_NE_TX_WAKE_THRESH)
+ 		goto unlock;
+ 	dma = dma_map_single(ne->dev, skb->data, skb->len, DMA_TO_DEVICE);
+ 	if (dma_mapping_error(ne->dev, dma)) {
+@@ -1669,14 +1679,15 @@ int cs7542_ne_wfo_xmit(struct net_device
+ 	buf->dma = dma;
+ 	buf->len = skb->len;
+ 	buf->packet_len = 0;
++	buf->port = port->id;
+ 	buf->page = false;
+ 	head = txq->head;
+ 	cs_ne_tx_desc(txq->desc + head * 8, cs_wfo_tx_header(), dma,
+ 		      skb->len, skb->len, true, true);
+ 	dma_wmb();
+ 	head = (head + 1) & (CS_NE_TX_DESC_NUM - 1);
+-	cs_ne_tx_submit(ne, head);
+-	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
++	cs_ne_tx_submit(port, head);
++	if (cs_ne_tx_free(txq) < CS_NE_TX_WAKE_THRESH)
+ 		cs_ne_tx_stop_all(ne);
+ 	cs_ne_tx_arm_timer(txq);
+ 	error = 0;
+@@ -1833,6 +1844,9 @@ static int cs_ne_open(struct net_device
  		return -ENODEV;
  	if (READ_ONCE(ne->txq.fault))
  		return -EIO;
@@ -120,7 +147,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	/* Open does not reset XRAM or rebuild the DMA buffer pools. */
  	if (READ_ONCE(port->rx_fault))
  		return -EIO;
-@@ -1757,7 +1770,7 @@ static int cs_ne_open(struct net_device
+@@ -1871,7 +1885,7 @@ static int cs_ne_open(struct net_device
  	ne->txq.stopping = false;
  	cs_ne_tx_arm_timer(&ne->txq);
  	/* A concurrent TX fault must be able to stop this queue permanently. */
@@ -129,7 +156,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  		netif_start_queue(ndev);
  	else
  		netif_stop_queue(ndev);
-@@ -1798,7 +1811,7 @@ static int cs_ne_stop(struct net_device
+@@ -1912,7 +1926,7 @@ static int cs_ne_stop(struct net_device
  	struct cs_ne_port *port = netdev_priv(ndev);
  	struct cs_ne *ne = port->ne;
  	struct cs_ne_txq *txq = &ne->txq;
@@ -138,7 +165,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	bool last = true;
  	int i, ret;
  
-@@ -1810,20 +1823,15 @@ static int cs_ne_stop(struct net_device
+@@ -1924,20 +1938,15 @@ static int cs_ne_stop(struct net_device
  			last = false;
  	if (last)
  		txq->stopping = true;
@@ -162,7 +189,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	if (ret)
  		netdev_warn(ndev, "TX still pending on close\n");
  	phylink_stop(port->phylink);
-@@ -2177,6 +2185,10 @@ static void cs_ne_hw_cleanup(void *data)
+@@ -2371,6 +2380,10 @@ static void cs_ne_hw_cleanup(void *data)
  			cs_ne_tx_unmap(ne, buf);
  			buf->len = 0;
  		}

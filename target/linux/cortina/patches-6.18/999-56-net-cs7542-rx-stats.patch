@@ -1,6 +1,6 @@
-From 363e003cd19159c68837460cfa5534328f4896db Mon Sep 17 00:00:00 2001
+From 2891cd22f18f529b7134bd0a197d3a1faa825ac7 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 16:42:55 +0300
+Date: Tue, 15 Dec 2026 16:43:11 +0300
 Subject: [PATCH] net: cortina: distinguish RX errors from allocation drops
 
 Count validated frames even when allocating the skb fails.
@@ -14,7 +14,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -1222,6 +1222,7 @@ recycle:
+@@ -1250,6 +1250,7 @@ recycle:
  	return true;
  
  drop:
@@ -22,7 +22,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	DEV_STATS_INC(ndev, rx_dropped);
  	goto recycle;
  }
-@@ -1318,10 +1319,6 @@ static int cs_ne_rx_poll(struct napi_str
+@@ -1346,10 +1347,6 @@ static int cs_ne_rx_poll(struct napi_str
  				port->rx_owned_polls++;
  				retry_at = ktime_add_us(ktime_get(), CS_NE_RX_SETTLE_US);
  			} else {
@@ -33,7 +33,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  				retry_at = ktime_add_ms(ktime_get(), 1);
  			}
  			/* Retry this snapshot without starting a second delay. */
-@@ -1363,7 +1360,7 @@ static int cs_ne_rx_poll(struct napi_str
+@@ -1391,7 +1388,7 @@ static int cs_ne_rx_poll(struct napi_str
  	}
  	if (fault && !READ_ONCE(port->rx_fault)) {
  		WRITE_ONCE(port->rx_fault, true);

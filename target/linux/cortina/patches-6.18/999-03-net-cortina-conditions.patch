@@ -1,6 +1,6 @@
-From d4ab9ba07b2965dee1c0597df7e05fab8889a1f9 Mon Sep 17 00:00:00 2001
+From 17a1aa4aa33c965619d65b94f76d929c6eb3cd17 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 00:17:08 +0300
+Date: Tue, 15 Dec 2026 00:17:21 +0300
 Subject: [PATCH] net: cortina: explain TX layout and RX ownership constraints
 
 Check frame layout, timer state and buffer ownership separately
@@ -13,7 +13,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -485,7 +485,9 @@ static int cs_ne_check_reserved_memory(s
+@@ -503,7 +503,9 @@ static int cs_ne_check_reserved_memory(s
  	no_map = of_property_read_bool(np, "no-map");
  	of_node_put(np);
  	/* Only the 512 MiB DDR layout is currently verified on CS7542. */
@@ -24,7 +24,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  		return dev_err_probe(ne->dev, -EINVAL, "unsupported QM DDR reservation\n");
  	return 0;
  }
-@@ -846,8 +848,9 @@ static bool cs_ne_rx_claim(struct cs_ne_
+@@ -864,8 +866,9 @@ static bool cs_ne_rx_claim(struct cs_ne_
  	guard(spinlock)(&ne->rx_pool[port->id].lock);
  	for (i = 0; i < count; i++) {
  		buf = bufs[i];
@@ -36,7 +36,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  			return false;
  		for (j = 0; j < i; j++)
  			if (buf == bufs[j])
-@@ -1028,16 +1031,19 @@ static void cs_ne_tx_complete(struct cs_
+@@ -1046,16 +1049,19 @@ static void cs_ne_tx_complete(struct cs_
   */
  static void cs_ne_tx_arm_timer(struct cs_ne_txq *txq)
  {
@@ -66,7 +66,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  }
  
  static enum hrtimer_restart cs_ne_tx_timer(struct hrtimer *t)
-@@ -1427,6 +1433,23 @@ unmap:
+@@ -1454,6 +1460,23 @@ unmap:
  	return -EIO;
  }
  
@@ -90,7 +90,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  static netdev_tx_t cs_ne_start_xmit(struct sk_buff *skb, struct net_device *ndev)
  {
  	struct cs_ne_port *port = netdev_priv(ndev);
-@@ -1442,9 +1465,7 @@ static netdev_tx_t cs_ne_start_xmit(stru
+@@ -1470,9 +1493,7 @@ static netdev_tx_t cs_ne_start_xmit(stru
  		goto drop;
  
  	total = skb->len;

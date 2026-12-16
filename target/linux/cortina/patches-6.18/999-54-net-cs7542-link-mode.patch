@@ -1,6 +1,6 @@
-From dd9a4ed77be14577804ad13aa9630024438b65cf Mon Sep 17 00:00:00 2001
+From e5beabb5e601df8d8ac25e3cc07c44936135af76 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 16:42:53 +0300
+Date: Tue, 15 Dec 2026 16:43:09 +0300
 Subject: [PATCH] net: cortina: limit the RGMII modes passed to phylink
 
 Use phylink_limit_mac_speed() and reject fixed configurations
@@ -15,7 +15,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -1562,20 +1562,56 @@ static void cs_ne_port_hw_init(struct cs
+@@ -1676,20 +1676,56 @@ static void cs_ne_port_hw_init(struct cs
  	       NI_MAC_RX_FLOW_DISABLE | NI_MAC_TX_FLOW_DISABLE);
  }
  
@@ -85,7 +85,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  }
  
  static void cs_ne_mac_config(struct phylink_config *config, unsigned int mode,
-@@ -1786,6 +1822,10 @@ static int cs_ne_set_link_ksettings(stru
+@@ -1900,6 +1936,10 @@ static int cs_ne_set_link_ksettings(stru
  {
  	struct cs_ne_port *port = netdev_priv(ndev);
  
@@ -96,7 +96,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	return phylink_ethtool_ksettings_set(port->phylink, cmd);
  }
  
-@@ -1896,6 +1936,9 @@ static int cs_ne_probe_port(struct cs_ne
+@@ -2052,6 +2092,9 @@ static int cs_ne_probe_port(struct cs_ne
  	ret = of_get_phy_mode(np, &port->interface);
  	if (ret)
  		return ret;
@@ -106,7 +106,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  
  	eth_hw_addr_set(ndev, ne->addresses[id]);
  	if (ne->random_addresses & BIT(id))
-@@ -1921,13 +1964,6 @@ static int cs_ne_probe_port(struct cs_ne
+@@ -2077,13 +2120,6 @@ static int cs_ne_probe_port(struct cs_ne
  
  	port->phylink_config.dev = &ndev->dev;
  	port->phylink_config.type = PHYLINK_NETDEV;

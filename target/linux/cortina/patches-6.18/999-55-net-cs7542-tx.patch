@@ -1,6 +1,6 @@
-From 5eef10c78792822939a309eb114c0665d9536e18 Mon Sep 17 00:00:00 2001
+From a0a736536eaf314d531d6ecce7f468efded8f844 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 16:42:54 +0300
+Date: Tue, 15 Dec 2026 16:43:10 +0300
 Subject: [PATCH] net: cortina: account for completed frames on the shared TX
  ring
 
@@ -11,12 +11,12 @@ last retired descriptor, including padding.
 
 Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 ---
- drivers/net/ethernet/cortina/cs752x_ne.c | 23 ++++++++++++++++++-----
- 1 file changed, 18 insertions(+), 5 deletions(-)
+ drivers/net/ethernet/cortina/cs752x_ne.c | 24 +++++++++++++++++++-----
+ 1 file changed, 19 insertions(+), 5 deletions(-)
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -229,6 +229,8 @@ struct cs_ne_tx_buf {
+@@ -240,6 +240,8 @@ struct cs_ne_tx_buf {
  	struct sk_buff *skb;
  	dma_addr_t dma;
  	u16 len;
@@ -25,7 +25,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	bool page;
  };
  
-@@ -586,8 +588,10 @@ static int cs_ne_dma_init(struct cs_ne *
+@@ -604,8 +606,10 @@ static int cs_ne_dma_init(struct cs_ne *
  	writel(0, ne->dma + DMA_LSO_TXQ_CONTROL(0));
  	writel((txq->desc_dma & ~0xf) | CS_NE_TX_DESC_ORDER,
  	       ne->dma + DMA_LSO_TXQ_BASE_DEPTH(0));
@@ -38,7 +38,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	txq->tail = txq->head;
  	writel(txq->head, ne->dma + DMA_LSO_TXQ_WPTR(0));
  
-@@ -1008,6 +1012,9 @@ static void cs_ne_tx_complete(struct cs_
+@@ -1026,6 +1030,9 @@ static void cs_ne_tx_complete(struct cs_
  			buf->len = 0;
  		}
  		if (buf->skb) {
@@ -48,7 +48,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  			__skb_queue_tail(completed, buf->skb);
  			buf->skb = NULL;
  		}
-@@ -1501,17 +1508,20 @@ static netdev_tx_t cs_ne_start_xmit(stru
+@@ -1529,17 +1536,20 @@ static netdev_tx_t cs_ne_start_xmit(stru
  	for (i = 0; i <= nfrags; i++) {
  		buf = &txq->bufs[head];
  		*buf = mapped[i];
@@ -58,7 +58,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 +			buf->port = port->id;
 +			buf->packet_len = total;
 +		}
- 		cs_ne_tx_desc(txq->desc + head * 8, port->id, buf->dma, buf->len,
+ 		cs_ne_tx_desc(txq->desc + head * 8, header, buf->dma, buf->len,
  			      total, !i, i == nfrags);
  		head = (head + 1) & (CS_NE_TX_DESC_NUM - 1);
  	}
@@ -71,7 +71,15 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
  		cs_ne_tx_stop_all(ne);
  	cs_ne_tx_arm_timer(txq);
-@@ -1711,7 +1721,10 @@ static int cs_ne_open(struct net_device
+@@ -1630,6 +1640,7 @@ int cs7542_ne_wfo_xmit(struct net_device
+ 	buf->skb = skb;
+ 	buf->dma = dma;
+ 	buf->len = skb->len;
++	buf->packet_len = 0;
+ 	buf->page = false;
+ 	head = txq->head;
+ 	cs_ne_tx_desc(txq->desc + head * 8, cs_wfo_tx_header(), dma,
+@@ -1825,7 +1836,10 @@ static int cs_ne_open(struct net_device
  	ne->txq.stopping = false;
  	cs_ne_tx_arm_timer(&ne->txq);
  	/* A concurrent TX fault must be able to stop this queue permanently. */

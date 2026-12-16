@@ -1,6 +1,6 @@
-From fa8f3c41d43610d6009bf63abae9c62c13fd386c Mon Sep 17 00:00:00 2001
+From 9e69e5f20beb3351b120ce189a3b759a130d4816 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 01:32:39 +0300
+Date: Tue, 15 Dec 2026 01:32:50 +0300
 Subject: [PATCH] net: cortina: wait for TX retirement on each port close
 
 Before disabling a MAC, wait for the descriptors that may still
@@ -17,7 +17,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -237,6 +237,8 @@ struct cs_ne_txq {
+@@ -248,6 +248,8 @@ struct cs_ne_txq {
  	struct cs_ne_tx_buf bufs[CS_NE_TX_DESC_NUM];
  	u16 head;
  	u16 tail;
@@ -26,7 +26,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	/* Serializes shared TX ring ownership and all port queue state. */
  	spinlock_t lock;
  	struct hrtimer timer;
-@@ -984,16 +986,16 @@ static void cs_ne_tx_complete(struct cs_
+@@ -1002,16 +1004,16 @@ static void cs_ne_tx_complete(struct cs_
  	struct cs_ne_txq *txq = &ne->txq;
  	struct cs_ne_tx_buf *buf;
  	u16 tail = txq->tail;
@@ -46,7 +46,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  		WRITE_ONCE(txq->fault, true);
  		cs_ne_tx_stop_all(ne);
  		dev_err_ratelimited(ne->dev, "invalid TX completion pointer %#x\n", rptr);
-@@ -1012,7 +1014,10 @@ static void cs_ne_tx_complete(struct cs_
+@@ -1030,7 +1032,10 @@ static void cs_ne_tx_complete(struct cs_
  		}
  		tail = (tail + 1) & (CS_NE_TX_DESC_NUM - 1);
  	}
@@ -58,7 +58,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	if (txq->stopping)
  		return;
  	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
-@@ -1708,22 +1713,35 @@ static int cs_ne_stop(struct net_device
+@@ -1822,22 +1827,35 @@ static int cs_ne_stop(struct net_device
  {
  	struct cs_ne_port *port = netdev_priv(ndev);
  	struct cs_ne *ne = port->ne;
@@ -101,7 +101,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	phylink_stop(port->phylink);
  	scoped_guard(spinlock_irqsave, &port->rx_irq_lock)
  		ni_wr(ne, NI_CPUXRAM_RXPKT_INTENABLE(port->id), 0);
-@@ -1740,10 +1758,10 @@ static int cs_ne_stop(struct net_device
+@@ -1854,10 +1872,10 @@ static int cs_ne_stop(struct net_device
  		 * completions and retain polling until the shared ring is empty.
  		 * Hardware-owned mappings remain live until completion or reset.
  		 */

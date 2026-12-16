@@ -1,6 +1,6 @@
-From 6cc5b15878b7bbb370cda20e6a7ebc1db5015dd7 Mon Sep 17 00:00:00 2001
+From 5394ddb4c1177a4d00509261e96e65b834027180 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 06:22:12 +0300
+Date: Tue, 15 Dec 2026 06:22:15 +0300
 Subject: [PATCH] net: cortina: reject system sleep with active network DMA
 
 Hardware owns RX pages from probe until teardown, even with no
@@ -16,7 +16,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -21,6 +21,7 @@
+@@ -22,6 +22,7 @@
  #include <linux/of_reserved_mem.h>
  #include <linux/phylink.h>
  #include <linux/platform_device.h>
@@ -24,9 +24,9 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  #include <linux/skbuff.h>
  #include <linux/spinlock.h>
  #include <linux/rtnetlink.h>
-@@ -2213,7 +2214,10 @@ static int cs_ne_probe(struct platform_d
+@@ -2554,7 +2555,10 @@ static int cs_ne_probe(struct platform_d
  		return ret;
- 	ports = ret;
+ #endif
  
 -	/* Stop any queues left running by firmware before the first reset. */
 +	/*
@@ -36,7 +36,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	ret = cs_ne_drain(ne);
  	if (ret)
  		return dev_err_probe(dev, ret, "cannot drain network engine before reset\n");
-@@ -2298,6 +2302,26 @@ static const struct of_device_id cs_ne_o
+@@ -2655,6 +2659,26 @@ static const struct of_device_id cs_ne_o
  };
  MODULE_DEVICE_TABLE(of, cs_ne_of_match);
  
@@ -63,7 +63,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  static struct platform_driver cs_ne_driver = {
  	.probe = cs_ne_probe,
  	.remove = cs_ne_remove,
-@@ -2305,6 +2329,7 @@ static struct platform_driver cs_ne_driv
+@@ -2662,6 +2686,7 @@ static struct platform_driver cs_ne_driv
  	.driver = {
  		.name = "cs7542-ethernet",
  		.of_match_table = cs_ne_of_match,

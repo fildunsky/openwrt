@@ -1,0 +1,27 @@
+From a64534ef0f3c2cec7e16889b9396f20781183063 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 22:11:32 +0300
+Subject: [PATCH] net: cortina: preserve packets on FE lookup misses
+
+Leave the SDB discard bit clear for accelerated classes as well.
+Unmatched packets go to the CPU. Per-class ACL rules still trap
+TTL zero and one on the hardware forwarding path.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs_fe_encode.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs_fe_encode.c
++++ b/drivers/net/ethernet/cortina/cs_fe_encode.c
+@@ -233,8 +233,8 @@ static void build_sdb(const struct cs_fe
+ 	LOOKUP_FIELD(payload, FE_SDB_HTUPL_EN_0, 1);
+ 	LOOKUP_FIELD(payload, FE_SDB_HTUPL_MASK_PTR_0, rows->mask_row);
+ 	LOOKUP_FIELD(payload, FE_SDB_HTUPL_PRI_0, 0);
+-	LOOKUP_FIELD(payload, FE_SDB_TTL_HOPLIMIT_ZERO_DISCARD_EN,
+-		     1); /* inherited TTL-zero policy */
++	/* Misses go to Linux. The class ACL traps TTL 0 and 1 on hits. */
++	LOOKUP_FIELD(payload, FE_SDB_TTL_HOPLIMIT_ZERO_DISCARD_EN, 0);
+ 	LOOKUP_FIELD(payload, FE_SDB_UU_FLOWIDX,
+ 		     rows->miss_fwd); /* unknown unicast */
+ 	LOOKUP_FIELD(payload, FE_SDB_BC_FLOWIDX,

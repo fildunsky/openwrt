@@ -1,6 +1,6 @@
-From 1115cb04c27b8f5c077afeac61b65bb6bce2e974 Mon Sep 17 00:00:00 2001
+From 570c2cdbf3b43026804d255625073525ce6893ca Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 00:17:07 +0300
+Date: Tue, 15 Dec 2026 00:17:20 +0300
 Subject: [PATCH] net: cortina: check DMA settling once per RX snapshot
 
 Preserve the ownership retry deadline. Avoid checking the clock for
@@ -13,7 +13,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -1248,10 +1248,23 @@ static void cs_ne_rx_rearm(struct cs_ne_
+@@ -1276,10 +1276,23 @@ static void cs_ne_rx_rearm(struct cs_ne_
  		ni_wr(ne, NI_CPUXRAM_RXPKT_INTENABLE(port->id), 1);
  }
  
@@ -37,7 +37,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  	bool fault;
  	struct cs_ne *ne = port->ne;
  	u32 wr, rd, next = 0, w1, units, seq;
-@@ -1259,31 +1272,31 @@ static int cs_ne_rx_poll(struct napi_str
+@@ -1287,31 +1300,31 @@ static int cs_ne_rx_poll(struct napi_str
  	LIST_HEAD(recycled);
  	int done = 0;
  
@@ -82,7 +82,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  			if (port->rx_owned_polls < CS_NE_RX_OWN_POLLS) {
  				port->rx_owned_polls++;
  				retry_at = ktime_add_us(ktime_get(), CS_NE_RX_SETTLE_US);
-@@ -1294,6 +1307,8 @@ static int cs_ne_rx_poll(struct napi_str
+@@ -1322,6 +1335,8 @@ static int cs_ne_rx_poll(struct napi_str
  				}
  				retry_at = ktime_add_ms(ktime_get(), 1);
  			}
@@ -91,7 +91,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  			break;
  		}
  		port->rx_owned_polls = 0;
-@@ -1315,6 +1330,7 @@ static int cs_ne_rx_poll(struct napi_str
+@@ -1343,6 +1358,7 @@ static int cs_ne_rx_poll(struct napi_str
  		done++;
  
  		if (rd == wr) {
@@ -99,7 +99,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  			port->rx_batch_due = 0;
  			if (done < budget) {
  				wr = cs_ne_rx_wr(port);
-@@ -1338,6 +1354,7 @@ static int cs_ne_rx_poll(struct napi_str
+@@ -1366,6 +1382,7 @@ static int cs_ne_rx_poll(struct napi_str
  	if (done) {
  		ni_wr(ne, NI_CPUXRAM_CPU_CFG_RX(port->id), rd);
  		port->rd = rd;

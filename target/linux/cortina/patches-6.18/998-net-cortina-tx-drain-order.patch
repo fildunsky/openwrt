@@ -1,6 +1,6 @@
-From 49465a4563ac853ea3560385033bcc7b9c30b5ca Mon Sep 17 00:00:00 2001
+From b5d4055c65ba4904a107fb919a999560b04eada0 Mon Sep 17 00:00:00 2001
 From: Fil Dunsky <filipp.dunsky@gmail.com>
-Date: Tue, 15 Dec 2026 00:17:06 +0300
+Date: Tue, 15 Dec 2026 00:17:19 +0300
 Subject: [PATCH] net: cortina: keep CPUXRAM TX active during DMA drain
 
 Block ingress first and wait for transmit queues to retire before
@@ -13,7 +13,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
 
 --- a/drivers/net/ethernet/cortina/cs752x_ne.c
 +++ b/drivers/net/ethernet/cortina/cs752x_ne.c
-@@ -1927,8 +1927,8 @@ static int cs_ne_drain(struct cs_ne *ne)
+@@ -2095,8 +2095,8 @@ static int cs_ne_drain(struct cs_ne *ne)
  	if (!ni) {
  		for (i = 0; i < CS_NE_PORTS; i++)
  			ni_rmw(ne, NI_ETH_MAC_CONFIG0(i), NI_MAC_RX_EN, 0);
@@ -24,7 +24,7 @@ Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
  		ni_rd(ne, NI_CPUXRAM_CFG);
  	}
  
-@@ -1947,6 +1947,12 @@ static int cs_ne_drain(struct cs_ne *ne)
+@@ -2115,6 +2115,12 @@ static int cs_ne_drain(struct cs_ne *ne)
  		}
  	}
  
