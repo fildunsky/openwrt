@@ -1,0 +1,67 @@
+From af122d581818881b742f139c75e3222b1dbb8885 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 02:47:57 +0300
+Subject: [PATCH] watchdog: arm_twd: let the core report the remaining time
+
+When the core supplies intermediate pings, the hardware counter
+only describes the current heartbeat. Rely on core timekeeping
+to include the rest of the user timeout in WDIOC_GETTIMELEFT
+and the timeleft attribute.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/watchdog/arm_twd_wdt.c | 22 ----------------------
+ 1 file changed, 22 deletions(-)
+
+--- a/drivers/watchdog/arm_twd_wdt.c
++++ b/drivers/watchdog/arm_twd_wdt.c
+@@ -86,7 +86,6 @@ struct twd_wdt {
+ 	bool resume_armed;
+ 	/* Remaining monotonic ns while the hardware is stopped for system sleep. */
+ 	s64 suspend_left;
+-	u32 counter;
+ 	bool running;
+ 	bool registered;
+ 	bool reset;
+@@ -152,13 +151,6 @@ static void twd_wdt_cpu_ping(void *data)
+ 	writel(twd_wdt_ticks(wdt), wdt->base + TWD_WDT_LOAD);
+ }
+ 
+-static void twd_wdt_cpu_counter(void *data)
+-{
+-	struct twd_wdt *wdt = data;
+-
+-	wdt->counter = readl(wdt->base + TWD_WDT_COUNTER);
+-}
+-
+ static void twd_wdt_cpu_probe(void *data)
+ {
+ 	struct twd_wdt *wdt = data;
+@@ -294,19 +286,6 @@ static int twd_wdt_set_timeout(struct wa
+ 	return 0;
+ }
+ 
+-static unsigned int twd_wdt_get_timeleft(struct watchdog_device *wdd)
+-{
+-	struct twd_wdt *wdt = watchdog_get_drvdata(wdd);
+-	u64 ticks;
+-
+-	guard(mutex)(&wdt->lock);
+-
+-	twd_wdt_call(wdt, twd_wdt_cpu_counter);
+-	ticks = (u64)wdt->counter * (TWD_WDT_PRESCALE + 1);
+-
+-	return div_u64(ticks, wdt->rate);
+-}
+-
+ /*
+  * The TWD runs from the peripheral clock, which follows the CPU clock. While
+  * the rate goes up, count with the new rate already: the watchdog then just
+@@ -528,7 +507,6 @@ static const struct watchdog_ops twd_wdt
+ 	.stop		= twd_wdt_stop,
+ 	.ping		= twd_wdt_ping,
+ 	.set_timeout	= twd_wdt_set_timeout,
+-	.get_timeleft	= twd_wdt_get_timeleft,
+ 	.restart	= twd_wdt_restart,
+ };
+ 

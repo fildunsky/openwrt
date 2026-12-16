@@ -1,0 +1,126 @@
+From d1f1fb49bcc4f5090b25d076b5e5da533bc73a62 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 15:36:44 +0300
+Subject: [PATCH] phy: cs7542: finish reset writes and balance the reference
+ clock
+
+Read back the global control register before timing a reset.
+Defer probing if the reference has no rate yet.
+
+Report a failed lane power-down and finish releasing the clock.
+All host teardown paths release the PHY. A stale power count
+would skip initialization when a new host acquires it.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/phy/phy-cs7542-pcie.c | 46 +++++++++++++++++++++++------------
+ 1 file changed, 31 insertions(+), 15 deletions(-)
+
+--- a/drivers/phy/phy-cs7542-pcie.c
++++ b/drivers/phy/phy-cs7542-pcie.c
+@@ -71,6 +71,19 @@ static const struct snow_reg snow_phy_24
+ 	{ 320, 0x0000000a }, { 324, 0x00f80000 },
+ };
+ 
++/* Complete the syscon write before a delay or access to the lane. */
++static int cs7542_phy_update(struct cs7542_serdes *sd, u32 mask, u32 value)
++{
++	unsigned int control;
++	int ret;
++
++	ret = regmap_update_bits(sd->global, GLOBAL_PHY_CONTROL, mask, value);
++	if (ret)
++		return ret;
++
++	return regmap_read(sd->global, GLOBAL_PHY_CONTROL, &control);
++}
++
+ static int cs7542_phy_power_off(struct phy *phy)
+ {
+ 	struct cs7542_lane *lane = phy_get_drvdata(phy);
+@@ -78,11 +91,16 @@ static int cs7542_phy_power_off(struct p
+ 	u32 mask = PHY_PD(p) | PHY_CMU_RESETN(p) | PHY_LN0_RESETN(p) | PHY_POR_N(p);
+ 	int ret;
+ 
+-	ret = regmap_update_bits(lane->serdes->global, GLOBAL_PHY_CONTROL, mask, PHY_PD(p));
++	ret = cs7542_phy_update(lane->serdes, mask, PHY_PD(p));
+ 	if (ret)
+-		return ret;
++		dev_warn(lane->serdes->dev, "lane %u power-down failed: %d\n", p, ret);
++
++	/*
++	 * Always release the clock and the PHY core's power reference.
++	 * The next power-on starts by putting the lane into reset.
++	 */
+ 	clk_disable_unprepare(lane->serdes->ref);
+-	return ret;
++	return 0;
+ }
+ 
+ static int cs7542_phy_power_on(struct phy *phy)
+@@ -98,13 +116,11 @@ static int cs7542_phy_power_on(struct ph
+ 		return ret;
+ 	mask = PHY_PD(p) | PHY_CMU_RESETN(p) | PHY_LN0_RESETN(p) | PHY_POR_N(p) |
+ 	       PHY_REFCLK_MASK(p);
+-	ret = regmap_update_bits(sd->global, GLOBAL_PHY_CONTROL, mask,
+-				 PHY_PD(p) | PHY_REFCLK_24MHZ(p));
++	ret = cs7542_phy_update(sd, mask, PHY_PD(p) | PHY_REFCLK_24MHZ(p));
+ 	if (ret)
+ 		goto power_off;
+ 	msleep(100);
+-	ret = regmap_update_bits(sd->global, GLOBAL_PHY_CONTROL, PHY_PD(p) | PHY_POR_N(p),
+-				 PHY_POR_N(p));
++	ret = cs7542_phy_update(sd, PHY_PD(p) | PHY_POR_N(p), PHY_POR_N(p));
+ 	if (ret)
+ 		goto power_off;
+ 	usleep_range(10, 20);
+@@ -114,8 +130,7 @@ static int cs7542_phy_power_on(struct ph
+ 		writel(snow_phy_24mhz[i].val, lane->base + snow_phy_24mhz[i].off);
+ 	}
+ 	writel(SNOW_REG0_CFG | SNOW_REG0_AHB_RESETN, lane->base + SNOW_COM_REG0);
+-	ret = regmap_update_bits(sd->global, GLOBAL_PHY_CONTROL, PHY_CMU_RESETN(p),
+-				 PHY_CMU_RESETN(p));
++	ret = cs7542_phy_update(sd, PHY_CMU_RESETN(p), PHY_CMU_RESETN(p));
+ 	if (ret)
+ 		goto power_off;
+ 	ret = readl_poll_timeout(sd->status + p * PHY_STATUS_STRIDE, value,
+@@ -126,17 +141,14 @@ static int cs7542_phy_power_on(struct ph
+ 	}
+ 	writel(SNOW_LANE_REG0_CFG | SNOW_LANE_REG0_MASTER_RESETN,
+ 	       lane->base + SNOW_COM_LANE_REG0);
+-	ret = regmap_update_bits(sd->global, GLOBAL_PHY_CONTROL, PHY_LN0_RESETN(p),
+-				 PHY_LN0_RESETN(p));
++	ret = cs7542_phy_update(sd, PHY_LN0_RESETN(p), PHY_LN0_RESETN(p));
+ 	if (ret)
+ 		goto power_off;
+ 	msleep(100);
+ 	return 0;
+ 
+ power_off:
+-	/* Failed power_on has no generic PHY power reference to retain. */
+-	if (cs7542_phy_power_off(phy))
+-		clk_disable_unprepare(sd->ref);
++	cs7542_phy_power_off(phy);
+ 	return ret;
+ }
+ 
+@@ -166,6 +178,7 @@ static int cs7542_phy_probe(struct platf
+ 	struct device *dev = &pdev->dev;
+ 	struct phy_provider *provider;
+ 	struct cs7542_serdes *sd;
++	unsigned long rate;
+ 	unsigned int id;
+ 	int ret, i;
+ 
+@@ -179,7 +192,10 @@ static int cs7542_phy_probe(struct platf
+ 	sd->ref = devm_clk_get(dev, NULL);
+ 	if (IS_ERR(sd->ref))
+ 		return dev_err_probe(dev, PTR_ERR(sd->ref), "reference clock\n");
+-	if (clk_get_rate(sd->ref) != 24000000)
++	rate = clk_get_rate(sd->ref);
++	if (!rate)
++		return dev_err_probe(dev, -EPROBE_DEFER, "reference clock has no rate\n");
++	if (rate != 24000000)
+ 		return dev_err_probe(dev, -EINVAL, "only 24 MHz reference supported\n");
+ 	ret = regmap_read(sd->global, GLOBAL_JTAG_ID, &id);
+ 	if (ret)

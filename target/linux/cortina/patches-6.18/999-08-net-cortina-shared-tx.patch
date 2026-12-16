@@ -1,0 +1,117 @@
+From fa8f3c41d43610d6009bf63abae9c62c13fd386c Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 01:32:39 +0300
+Subject: [PATCH] net: cortina: wait for TX retirement on each port close
+
+Before disabling a MAC, wait for the descriptors that may still
+target it. Other ports can advance the shared read pointer past
+the saved head. Use the number of descriptors retired since the
+snapshot so later submissions do not extend the wait. Keep the
+hardware pointer check for the last close, when the completion
+timer may already have switched to slow polling.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 46 ++++++++++++++++--------
+ 1 file changed, 32 insertions(+), 14 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -237,6 +237,8 @@ struct cs_ne_txq {
+ 	struct cs_ne_tx_buf bufs[CS_NE_TX_DESC_NUM];
+ 	u16 head;
+ 	u16 tail;
++	/* Monotonic descriptor count, including wraps of the shared ring. */
++	u32 retired;
+ 	/* Serializes shared TX ring ownership and all port queue state. */
+ 	spinlock_t lock;
+ 	struct hrtimer timer;
+@@ -984,16 +986,16 @@ static void cs_ne_tx_complete(struct cs_
+ 	struct cs_ne_txq *txq = &ne->txq;
+ 	struct cs_ne_tx_buf *buf;
+ 	u16 tail = txq->tail;
+-	u32 rptr;
++	u32 rptr, count;
+ 	int i;
+ 
+ 	if (txq->fault)
+ 		return;
+ 	rptr = readl(ne->dma + DMA_LSO_TXQ_RPTR(0)) & DMA_PTR_MASK;
++	count = (rptr - tail) & (CS_NE_TX_DESC_NUM - 1);
+ 	/* Never consume unsubmitted descriptors or loop past the ring boundary. */
+ 	if (rptr >= CS_NE_TX_DESC_NUM ||
+-	    ((rptr - tail) & (CS_NE_TX_DESC_NUM - 1)) >
+-	    ((txq->head - tail) & (CS_NE_TX_DESC_NUM - 1))) {
++	    count > ((txq->head - tail) & (CS_NE_TX_DESC_NUM - 1))) {
+ 		WRITE_ONCE(txq->fault, true);
+ 		cs_ne_tx_stop_all(ne);
+ 		dev_err_ratelimited(ne->dev, "invalid TX completion pointer %#x\n", rptr);
+@@ -1012,7 +1014,10 @@ static void cs_ne_tx_complete(struct cs_
+ 		}
+ 		tail = (tail + 1) & (CS_NE_TX_DESC_NUM - 1);
+ 	}
+-	WRITE_ONCE(txq->tail, tail);
++	if (count) {
++		WRITE_ONCE(txq->tail, tail);
++		WRITE_ONCE(txq->retired, txq->retired + count);
++	}
+ 	if (txq->stopping)
+ 		return;
+ 	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
+@@ -1708,22 +1713,35 @@ static int cs_ne_stop(struct net_device
+ {
+ 	struct cs_ne_port *port = netdev_priv(ndev);
+ 	struct cs_ne *ne = port->ne;
++	struct cs_ne_txq *txq = &ne->txq;
++	u32 retired, start, pending;
+ 	bool last = true;
+-	int i;
++	int i, ret;
+ 
+ 	/* Serialize queue wakeups before waiting for ndo_start_xmit to finish. */
+-	spin_lock_bh(&ne->txq.lock);
++	spin_lock_bh(&txq->lock);
+ 	WRITE_ONCE(port->opened, false);
+ 	for (i = 0; i < CS_NE_PORTS; i++)
+ 		if (ne->ports[i] && READ_ONCE(ne->ports[i]->opened))
+ 			last = false;
+ 	if (last)
+-		ne->txq.stopping = true;
+-	spin_unlock_bh(&ne->txq.lock);
++		txq->stopping = true;
++	/* Closing the port under the TX lock excludes further submissions. */
++	start = txq->retired;
++	pending = (txq->head - txq->tail) & (CS_NE_TX_DESC_NUM - 1);
++	spin_unlock_bh(&txq->lock);
+ 	netif_tx_disable(ndev);
+-	/* Leave the MAC running until the shared ring has drained. */
+-	if (last && cs_ne_wait_tx(ne, 0, ne->txq.head))
+-		netdev_warn(ndev, "TX still pending on last close\n");
++
++	/* Other ports may advance RPTR past our snapshot and wrap the ring.
++	 * Wait only for the descriptors queued when this port stopped.
++	 */
++	if (last)
++		ret = cs_ne_wait_tx(ne, 0, txq->head);
++	else
++		ret = read_poll_timeout(READ_ONCE, retired, retired - start >= pending,
++					20, CS_NE_DRAIN_TIMEOUT_US, false, txq->retired);
++	if (ret)
++		netdev_warn(ndev, "TX still pending on close\n");
+ 	phylink_stop(port->phylink);
+ 	scoped_guard(spinlock_irqsave, &port->rx_irq_lock)
+ 		ni_wr(ne, NI_CPUXRAM_RXPKT_INTENABLE(port->id), 0);
+@@ -1740,10 +1758,10 @@ static int cs_ne_stop(struct net_device
+ 		 * completions and retain polling until the shared ring is empty.
+ 		 * Hardware-owned mappings remain live until completion or reset.
+ 		 */
+-		spin_lock_bh(&ne->txq.lock);
++		spin_lock_bh(&txq->lock);
+ 		cs_ne_tx_complete(ne, &completed);
+-		cs_ne_tx_arm_timer(&ne->txq);
+-		spin_unlock_bh(&ne->txq.lock);
++		cs_ne_tx_arm_timer(txq);
++		spin_unlock_bh(&txq->lock);
+ 		cs_ne_tx_consume(&completed);
+ 	}
+ 	return 0;

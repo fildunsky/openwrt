@@ -1,0 +1,83 @@
+From 372fb8934b7b507b372da0d9952a35752cec7397 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 01:30:11 +0300
+Subject: [PATCH] serial: cortina: handle console and TTY state across suspend
+
+Mask TX even with a pending x_char while serial core drains the
+FIFO. Restore RX if a closed console has no TTY to apply line
+settings after startup. Preserve polling settings on consoles
+kept awake during suspend. Lock the early port for frame timing.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 24 +++++++++++++++++-------
+ 1 file changed, 17 insertions(+), 7 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -123,8 +123,8 @@ static unsigned int cortina_uart_get_mct
+ 
+ static void cortina_uart_stop_tx(struct uart_port *port)
+ {
+-	/* Software flow control must get through even on a stopped line. */
+-	if (!port->x_char)
++	/* Keep x_char pending across suspend without refilling the FIFO. */
++	if (port->suspended || !port->x_char)
+ 		cortina_uart_ie_update(port, CORTINA_UART_IRQ_TX_EMPTY, 0);
+ }
+ 
+@@ -265,7 +265,7 @@ static int cortina_uart_startup(struct u
+ 
+ 	guard(uart_port_lock_irqsave)(port);
+ 
+-	/* Serial core supplies the line settings immediately after startup. */
++	/* Normally serial core sets the line up immediately after startup. */
+ 	up->start_rx = true;
+ 	return 0;
+ }
+@@ -552,6 +552,7 @@ static int __init cortina_uart_earlycon_
+ 	 * Allow for the longest frame and, if no speed was supplied, the
+ 	 * slowest supported line. Leave the firmware configuration intact.
+ 	 */
++	guard(uart_port_lock_irqsave)(&dev->port);
+ 	uart_update_timeout(&dev->port, CS8 | PARENB | CSTOPB,
+ 			    max(dev->baud, CORTINA_UART_MIN_BAUD));
+ 	dev->con->write = cortina_uart_earlycon_write;
+@@ -676,8 +677,11 @@ static int cortina_uart_suspend(struct d
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Leave wakeup lines and ports kept awake by the core alone. */
+-	if (!IS_ENABLED(CONFIG_CONSOLE_POLL) || !port->suspended)
++	if (!IS_ENABLED(CONFIG_CONSOLE_POLL))
++		return 0;
++
++	/* Serial core also reapplies termios to an awake console. */
++	if (!port->suspended && (!uart_console(port) || console_suspend_enabled))
+ 		return 0;
+ 
+ 	/* An open TTY will have its line settings restored by serial core. */
+@@ -710,15 +714,21 @@ static int cortina_uart_resume(struct de
+ 	if (ret)
+ 		return ret;
+ 
+-	if (up->poll_cfg & CORTINA_UART_CFG_EN) {
+-		guard(uart_port_lock_irqsave)(port);
++	guard(uart_port_lock_irqsave)(port);
+ 
++	if (up->poll_cfg & CORTINA_UART_CFG_EN) {
+ 		WRITE_ONCE(port->frame_time, up->poll_frame_time);
+ 		writel(up->poll_sample, port->membase + CORTINA_UART_RX_SAMPLE);
+ 		writel(up->poll_cfg, port->membase + CORTINA_UART_CFG);
+ 		up->poll_cfg = 0;
+ 	}
+ 
++	/* A closed console gets termios before startup and has no TTY. */
++	if (up->start_rx) {
++		up->start_rx = false;
++		cortina_uart_ie_update(port, 0, CORTINA_UART_IRQ_RX_NONEMPTY);
++	}
++
+ 	return 0;
+ }
+ 

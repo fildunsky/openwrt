@@ -1,0 +1,38 @@
+From 8361379dcb373e786787d9e5bdcfced288466dc5 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 19:14:49 +0300
+Subject: [PATCH] mtd: rawnand: reset read retry mode after transfer errors
+
+Restore the default threshold before deselecting a target on
+an error exit. Preserve the error that aborted the read.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/nand_base.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+--- a/drivers/mtd/nand/raw/nand_base.c
++++ b/drivers/mtd/nand/raw/nand_base.c
+@@ -3583,9 +3583,9 @@ read_retry:
+ 		/* Reset to retry mode 0 */
+ 		if (retry_mode) {
+ 			ret = nand_setup_read_retry(chip, 0);
++			retry_mode = 0;
+ 			if (ret < 0)
+ 				break;
+-			retry_mode = 0;
+ 		}
+ 
+ 		if (!readlen)
+@@ -3604,6 +3604,11 @@ read_retry:
+ 			nand_select_target(chip, chipnr);
+ 		}
+ 	}
++
++	/* Preserve the read error if restoring the default threshold fails. */
++	if (retry_mode && nand_setup_read_retry(chip, 0) < 0)
++		pr_warn_ratelimited("failed to restore NAND read retry mode\n");
++
+ 	nand_deselect_target(chip);
+ 
+ 	if (WARN_ON_ONCE(chip->cont_read.ongoing))

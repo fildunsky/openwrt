@@ -1,0 +1,28 @@
+From 8edb121ccdfcf2d7a342c0d109a3da95eb1b6918 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 23:24:32 +0300
+Subject: [PATCH] mtd: rawnand: stop software ECC on raw read failure
+
+A failed raw transfer can leave part of the data or spare area
+unchanged. Propagate its error before calculating ECC or updating
+the correction statistics.
+
+Fixes: 90424de8d064 ("[MTD] [NAND] Use ecc.read/write_page_raw consequently")
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/nand_base.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+--- a/drivers/mtd/nand/raw/nand_base.c
++++ b/drivers/mtd/nand/raw/nand_base.c
+@@ -2952,7 +2952,9 @@ static int nand_read_page_swecc(struct n
+ 	uint8_t *ecc_code = chip->ecc.code_buf;
+ 	unsigned int max_bitflips = 0;
+ 
+-	chip->ecc.read_page_raw(chip, buf, 1, page);
++	ret = chip->ecc.read_page_raw(chip, buf, 1, page);
++	if (ret < 0)
++		return ret;
+ 
+ 	for (i = 0; eccsteps; eccsteps--, i += eccbytes, p += eccsize)
+ 		chip->ecc.calculate(chip, p, &ecc_calc[i]);

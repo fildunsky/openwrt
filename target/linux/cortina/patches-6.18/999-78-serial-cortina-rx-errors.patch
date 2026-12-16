@@ -1,0 +1,79 @@
+From d56a8b3870be467087a8d1f09df66915c5c2cf16 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 01:30:12 +0300
+Subject: [PATCH] serial: cortina: collect RX errors while draining the FIFO
+
+A new parity or framing event can arrive during an interrupt.
+Read and acknowledge new errors before taking the next byte.
+Keep events pending across invalid data reads.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 37 +++++++++++++++++++++----------
+ 1 file changed, 25 insertions(+), 12 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -160,30 +160,42 @@ static void cortina_uart_stop_rx(struct
+ 	cortina_uart_ie_update(port, CORTINA_UART_IRQ_RX_NONEMPTY, 0);
+ }
+ 
+-static void cortina_uart_rx_chars(struct uart_port *port, u32 status)
++static void cortina_uart_rx_errors(struct uart_port *port, u32 status)
+ {
+-	struct tty_port *tport = &port->state->port;
+-	unsigned int budget = CORTINA_UART_RX_BUDGET;
+-	u32 data, err;
+-
+ 	if (status & CORTINA_UART_IRQ_RX_OVERRUN)
+ 		port->icount.overrun++;
+ 	if (status & CORTINA_UART_IRQ_RX_PARITY)
+ 		port->icount.parity++;
+ 	if (status & CORTINA_UART_IRQ_RX_STOP)
+ 		port->icount.frame++;
++}
+ 
+-	/*
+-	 * The parity and framing error status is only latched in the interrupt
+-	 * register, not per character, so charge it to the first character
+-	 * read in this pass.
+-	 */
+-	err = status & port->read_status_mask & CORTINA_UART_IRQ_RX_ERR;
++static void cortina_uart_rx_chars(struct uart_port *port, u32 status)
++{
++	struct tty_port *tport = &port->state->port;
++	unsigned int budget = CORTINA_UART_RX_BUDGET;
++	u32 data, err;
++
++	cortina_uart_rx_errors(port, status);
++	err = status & CORTINA_UART_IRQ_RX_ERR;
+ 
+ 	while (budget-- && !(readl(port->membase + CORTINA_UART_INFO) &
+ 			     CORTINA_UART_INFO_RX_EMPTY)) {
+ 		u8 ch, flag = TTY_NORMAL;
+-		u32 ch_err = err;
++		u32 ch_err, pending;
++
++		/*
++		 * Errors are latched for the FIFO, not individual bytes.
++		 * Charge new errors to the next valid byte in this pass.
++		 */
++		pending = readl(port->membase + CORTINA_UART_INT) &
++			  (CORTINA_UART_IRQ_RX_ERR | CORTINA_UART_IRQ_RX_OVERRUN);
++		if (pending) {
++			writel(pending, port->membase + CORTINA_UART_INT);
++			cortina_uart_rx_errors(port, pending);
++			status |= pending;
++			err |= pending & CORTINA_UART_IRQ_RX_ERR;
++		}
+ 
+ 		data = readl(port->membase + CORTINA_UART_RXDAT);
+ 		if (!(data & CORTINA_UART_RXDAT_VALID))
+@@ -191,6 +203,7 @@ static void cortina_uart_rx_chars(struct
+ 
+ 		port->icount.rx++;
+ 		ch = FIELD_GET(CORTINA_UART_RXDAT_DATA, data);
++		ch_err = err & port->read_status_mask;
+ 		err = 0;
+ 
+ 		if (ch_err & CORTINA_UART_IRQ_RX_PARITY)

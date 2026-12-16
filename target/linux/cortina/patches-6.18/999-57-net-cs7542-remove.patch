@@ -1,0 +1,48 @@
+From 61958a09667382bd0a46ed2aff42a801d121227b Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 16:42:55 +0300
+Subject: [PATCH] net: cortina: drain TX before waiting for port references
+
+Unregister the ports together under RTNL. Quiesce hardware and
+release the shared ring before the networking core waits for
+references held by pending skbs. Destroy phylink outside RTNL.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -2151,14 +2151,30 @@ static void cs_ne_hw_cleanup(void *data)
+ static void cs_ne_remove(struct platform_device *pdev)
+ {
+ 	struct cs_ne *ne = platform_get_drvdata(pdev);
++	LIST_HEAD(unregister);
+ 	int i;
+ 
+ 	if (!ne || ne->hw_cleanup_done)
+ 		return;
++
++	/* Release pending skbs before rtnl_unlock() waits for netdev refs. */
++	rtnl_lock();
++	for (i = 0; i < CS_NE_PORTS; i++) {
++		struct cs_ne_port *port = ne->ports[i];
++
++		if (!port || !port->registered)
++			continue;
++		unregister_netdevice_queue(port->ndev, &unregister);
++		port->registered = false;
++	}
++	unregister_netdevice_many(&unregister);
++	devm_release_action(ne->dev, cs_ne_hw_cleanup, ne);
++	rtnl_unlock();
++
++	/* phylink_destroy() can take RTNL. */
+ 	for (i = 0; i < CS_NE_PORTS; i++)
+ 		if (ne->ports[i])
+ 			devm_release_action(ne->dev, cs_ne_port_cleanup, ne->ports[i]);
+-	devm_release_action(ne->dev, cs_ne_hw_cleanup, ne);
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 

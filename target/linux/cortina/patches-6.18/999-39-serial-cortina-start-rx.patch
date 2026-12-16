@@ -1,0 +1,113 @@
+From 505828b8506d028f860c882197f13eb4e5ab84f3 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 11:23:45 +0300
+Subject: [PATCH] serial: cortina: start reception after programming the line
+
+Keep RX interrupts masked until serial core supplies the initial
+line format and baud. Stop the receiver for the FIFO flush and
+acknowledge stale events before re-enabling it. Remember a TTY
+shutdown for sleep without consulting port state after shutdown.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 39 ++++++++++++++++++++-----------
+ 1 file changed, 25 insertions(+), 14 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -67,6 +67,8 @@
+ struct cortina_uart_port {
+ 	struct uart_port port;
+ 	struct clk *clk;
++	bool start_rx;
++	bool tty_suspended;
+ 	u32 poll_cfg;
+ 	u32 poll_sample;
+ };
+@@ -247,7 +249,7 @@ static void cortina_uart_rx_flush(struct
+ 
+ static int cortina_uart_startup(struct uart_port *port)
+ {
+-	u32 cfg;
++	struct cortina_uart_port *up = container_of(port, struct cortina_uart_port, port);
+ 	int ret;
+ 
+ 	scoped_guard(uart_port_lock_irqsave, port) {
+@@ -262,23 +264,19 @@ static int cortina_uart_startup(struct u
+ 
+ 	guard(uart_port_lock_irqsave)(port);
+ 
+-	cfg = readl(port->membase + CORTINA_UART_CFG);
+-	cfg |= CORTINA_UART_CFG_EN | CORTINA_UART_CFG_RX_EN | CORTINA_UART_CFG_TX_EN;
+-	writel(cfg, port->membase + CORTINA_UART_CFG);
+-
+-	/* Drop whatever was received while the port was closed */
+-	cortina_uart_rx_flush(port);
+-	writel(CORTINA_UART_IRQ_ALL, port->membase + CORTINA_UART_INT);
+-
+-	writel(CORTINA_UART_IRQ_RX_NONEMPTY, port->membase + CORTINA_UART_IE);
+-
++	/* Serial core supplies the line settings immediately after startup. */
++	up->start_rx = true;
+ 	return 0;
+ }
+ 
+ static void cortina_uart_shutdown(struct uart_port *port)
+ {
++	struct cortina_uart_port *up = container_of(port, struct cortina_uart_port, port);
++
+ 	scoped_guard(uart_port_lock_irqsave, port) {
+ 		writel(0, port->membase + CORTINA_UART_IE);
++		up->start_rx = false;
++		up->tty_suspended = port->suspended;
+ 		if (!port->suspended)
+ 			port->x_char = 0;
+ 		/* Polling can still receive characters after the last TTY close. */
+@@ -295,6 +293,7 @@ static void cortina_uart_set_termios(str
+ 				     struct ktermios *termios,
+ 				     const struct ktermios *old)
+ {
++	struct cortina_uart_port *up = container_of(port, struct cortina_uart_port, port);
+ 	unsigned int baud, div, min_baud, max_baud;
+ 	u32 cfg;
+ 
+@@ -344,9 +343,20 @@ static void cortina_uart_set_termios(str
+ 
+ 	uart_update_timeout(port, termios->c_cflag, baud);
+ 
+-	writel(cfg, port->membase + CORTINA_UART_CFG);
+-	/* Sample the received bits in the middle of the bit time */
++	if (up->start_rx) {
++		/* No character may arrive between the flush and the final ack. */
++		writel(cfg & ~CORTINA_UART_CFG_RX_EN, port->membase + CORTINA_UART_CFG);
++		cortina_uart_rx_flush(port);
++		writel(CORTINA_UART_IRQ_ALL, port->membase + CORTINA_UART_INT);
++	}
++
+ 	writel(div / 2, port->membase + CORTINA_UART_RX_SAMPLE);
++	writel(cfg, port->membase + CORTINA_UART_CFG);
++
++	if (up->start_rx) {
++		up->start_rx = false;
++		writel(CORTINA_UART_IRQ_RX_NONEMPTY, port->membase + CORTINA_UART_IE);
++	}
+ 
+ 	if (tty_termios_baud_rate(termios))
+ 		tty_termios_encode_baud_rate(termios, baud, baud);
+@@ -653,6 +663,7 @@ static int cortina_uart_suspend(struct d
+ 	struct uart_port *port = &up->port;
+ 	int ret;
+ 
++	up->tty_suspended = false;
+ 	up->poll_cfg = 0;
+ 	ret = uart_suspend_port(&cortina_uart_driver, port);
+ 	if (ret)
+@@ -663,7 +674,7 @@ static int cortina_uart_suspend(struct d
+ 		return 0;
+ 
+ 	/* Serial core restores consoles and open TTYs, but skips polling. */
+-	if (uart_console(port) || tty_port_suspended(&port->state->port))
++	if (uart_console(port) || up->tty_suspended)
+ 		return 0;
+ 
+ 	guard(uart_port_lock_irqsave)(port);

@@ -1,0 +1,32 @@
+From bf5c0fe6feb5bae38ba4bf30871ca7379b0eca3a Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 05:24:49 +0300
+Subject: [PATCH] serial: cortina: allow for slow early console output
+
+Earlycon reuses the firmware configuration. Without a frame time
+the first full FIFO can cause subsequent characters to be lost
+when a single character takes longer than the 10 ms minimum.
+Set the timeout from the supplied baud rate and allow for the
+slowest supported line if the firmware speed is not specified.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -531,6 +531,13 @@ static int __init cortina_uart_earlycon_
+ 	if (!dev->port.membase)
+ 		return -ENODEV;
+ 
++	/*
++	 * Earlycon uses the firmware settings without calling set_termios().
++	 * Allow for the longest frame and, if no speed was supplied, the
++	 * slowest supported line. Leave the firmware configuration intact.
++	 */
++	uart_update_timeout(&dev->port, CS8 | PARENB | CSTOPB,
++			    max(dev->baud, CORTINA_UART_MIN_BAUD));
+ 	dev->con->write = cortina_uart_earlycon_write;
+ 
+ 	return 0;

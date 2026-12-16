@@ -1,0 +1,123 @@
+From e20620f16384ffed2f05b7ea3e358c110bdbbefa Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 15:27:41 +0300
+Subject: [PATCH] PCI: cs7542: serialize shared PERST# transitions
+
+Almond+ wires both radios and the USB controller to one GPIO.
+The reset core updates the reference count before calling the
+provider. Serialize the three ports so a later transition cannot
+finish ahead of the first one. Use the same path for a retained
+link and drop the lock before waiting for link training.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 48 ++++++++++++++++--------
+ 1 file changed, 32 insertions(+), 16 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -112,6 +112,9 @@ static DEFINE_MUTEX(parked_link_lock);
+ static struct cortina_pcie_link *parked_links[2];
+ static bool stopping;
+ 
++/* The last assert and the first deassert can drive the same GPIO. */
++static DEFINE_MUTEX(perst_lock);
++
+ static int cortina_pcie_link_serdes(struct device *dev)
+ {
+ 	struct platform_device *serdes;
+@@ -235,18 +238,35 @@ static enum dw_pcie_ltssm cortina_pcie_g
+ 	return FIELD_GET(APP_LTSSM_STATE, readl(cp->app + APP_PM_STATUS));
+ }
+ 
+-static void cortina_pcie_assert_perst(struct cortina_pcie *cp)
++static void cortina_pcie_assert_perst(struct cortina_pcie_link *link)
+ {
++	struct cortina_pcie_port *port = &link->port;
+ 	int ret;
+ 
+-	if (!cp->link->port.perst_deasserted)
++	guard(mutex)(&perst_lock);
++	if (!port->perst_deasserted)
+ 		return;
+ 
+-	ret = reset_control_assert(cp->link->port.perst);
++	ret = reset_control_assert(port->perst);
+ 	if (ret)
+-		dev_warn(cp->pci.dev, "failed to assert PERST#: %d\n", ret);
++		dev_warn(link->dev, "failed to assert PERST#: %d\n", ret);
+ 	else
+-		cp->link->port.perst_deasserted = false;
++		port->perst_deasserted = false;
++}
++
++static int cortina_pcie_deassert_perst(struct cortina_pcie_port *port)
++{
++	int ret;
++
++	guard(mutex)(&perst_lock);
++	if (!port->perst || port->perst_deasserted)
++		return 0;
++
++	ret = reset_control_deassert(port->perst);
++	if (!ret)
++		port->perst_deasserted = true;
++
++	return ret;
+ }
+ 
+ static int cortina_pcie_train_link(struct cortina_pcie *cp)
+@@ -254,13 +274,10 @@ static int cortina_pcie_train_link(struc
+ 	u32 value;
+ 	int ret;
+ 
+-	if (cp->link->port.perst && !cp->link->port.perst_deasserted) {
+-		ret = reset_control_deassert(cp->link->port.perst);
+-		if (ret)
+-			return ret;
++	ret = cortina_pcie_deassert_perst(&cp->link->port);
++	if (ret)
++		return ret;
+ 
+-		cp->link->port.perst_deasserted = true;
+-	}
+ 	msleep(PCIE_RESET_CONFIG_WAIT_MS);
+ 
+ 	value = readl(cp->app + APP_CORE_CONFIG);
+@@ -893,7 +910,7 @@ static const struct dw_pcie_ops cortina_
+ 
+ static void cortina_pcie_power_off(struct cortina_pcie *cp)
+ {
+-	cortina_pcie_assert_perst(cp);
++	cortina_pcie_assert_perst(cp->link);
+ 	reset_control_assert(cp->link->reset);
+ 	phy_power_off(cp->link->phy);
+ 	phy_exit(cp->link->phy);
+@@ -915,8 +932,7 @@ static void cortina_pcie_free_link(struc
+ 
+ static void cortina_pcie_drop_link(struct cortina_pcie_link *link)
+ {
+-	if (link->port.perst_deasserted)
+-		reset_control_assert(link->port.perst);
++	cortina_pcie_assert_perst(link);
+ 	reset_control_assert(link->reset);
+ 	phy_power_off(link->phy);
+ 	phy_exit(link->phy);
+@@ -1097,7 +1113,7 @@ setup_failed:
+ 	if (cp->park_link)
+ 		return dev_err_probe(dev, ret, "retained host initialization\n");
+ power_off:
+-	cortina_pcie_assert_perst(cp);
++	cortina_pcie_assert_perst(cp->link);
+ 	reset_control_assert(cp->link->reset);
+ 	phy_power_off(cp->link->phy);
+ exit_phy:
+@@ -1204,7 +1220,7 @@ static void cortina_pcie_shutdown(struct
+ 	pci_bus_set_ops(cp->pci.pp.bridge->bus, &cortina_reset_pci_ops);
+ 	disable_irq(cp->irq);
+ 	cortina_pcie_disable_ltssm(cp);
+-	cortina_pcie_assert_perst(cp);
++	cortina_pcie_assert_perst(cp->link);
+ 	reset_control_assert(cp->link->reset);
+ }
+ 

@@ -1,0 +1,161 @@
+From 4e640dd0a4988629a182dcea9f4356defc496dd5 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 04:45:48 +0300
+Subject: [PATCH] PCI: cs7542: unwind retained links on registration failure
+
+Check link state after scanning a retained port. Tear down the
+host if link loss prevented enumeration. Drain parked links on
+registration failure and share the powered teardown sequence
+with normal removal. Assert reset only once on that path.
+
+Use the 4 KiB configuration window and restore bus numbers
+before configuration access resumes after a Root Port reset.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 49 ++++++++++++++----------
+ 1 file changed, 29 insertions(+), 20 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -117,12 +117,13 @@ static DEFINE_MUTEX(perst_lock);
+ static int cortina_pcie_link_serdes(struct device *dev)
+ {
+ 	struct device_node *np __free(device_node) = of_parse_phandle(dev->of_node, "phys", 0);
+-	struct device *serdes __free(put_device) = NULL;
+ 
+ 	if (!of_device_is_available(np) || !of_device_is_compatible(np, "cortina,cs7542-serdes"))
+ 		return dev_err_probe(dev, -EINVAL, "missing CS7542 SerDes\n");
+ 
+-	serdes = bus_find_device_by_of_node(&platform_bus_type, np);
++	struct device *serdes __free(put_device) =
++		bus_find_device_by_of_node(&platform_bus_type, np);
++
+ 	if (!serdes)
+ 		return -EPROBE_DEFER;
+ 
+@@ -636,7 +637,7 @@ static int cortina_pcie_reset_root_port(
+ 	struct pci_ops *saved_ops;
+ 	bool in_reset = false;
+ 	unsigned long flags;
+-	u32 mask, status;
++	u32 mask, status, buses;
+ 	u16 control;
+ 	int ret;
+ 
+@@ -671,6 +672,7 @@ static int cortina_pcie_reset_root_port(
+ 	if (ret)
+ 		goto finish;
+ 
++	buses = readl(pci->dbi_base + PCI_PRIMARY_BUS);
+ 	control = readw(pci->dbi_base + PCI_BRIDGE_CONTROL);
+ 	writew(control | PCI_BRIDGE_CTL_BUS_RESET,
+ 	       pci->dbi_base + PCI_BRIDGE_CONTROL);
+@@ -703,6 +705,9 @@ static int cortina_pcie_reset_root_port(
+ 	if (ret)
+ 		goto finish;
+ 
++	/* Replace the DWC defaults before reopening configuration access. */
++	writel(buses, pci->dbi_base + PCI_PRIMARY_BUS);
++
+ 	if (cp->msi_ready) {
+ 		cortina_pcie_program_msi(pp, false);
+ 		cortina_pcie_enable_msi_receiver(cp);
+@@ -926,15 +931,6 @@ static const struct dw_pcie_ops cortina_
+ 	.stop_link = cortina_pcie_stop_link,
+ };
+ 
+-static void cortina_pcie_power_off(struct cortina_pcie *cp)
+-{
+-	cortina_pcie_assert_perst(cp->link);
+-	reset_control_assert(cp->link->reset);
+-	phy_power_off(cp->link->phy);
+-	phy_exit(cp->link->phy);
+-	clk_disable_unprepare(cp->link->clk);
+-}
+-
+ static void cortina_pcie_free_link(struct cortina_pcie_link *link)
+ {
+ 	reset_control_put(link->port.perst);
+@@ -948,13 +944,18 @@ static void cortina_pcie_free_link(struc
+ 	kfree(link);
+ }
+ 
+-static void cortina_pcie_drop_link(struct cortina_pcie_link *link)
++static void cortina_pcie_power_off(struct cortina_pcie_link *link)
+ {
+ 	cortina_pcie_assert_perst(link);
+ 	reset_control_assert(link->reset);
+ 	phy_power_off(link->phy);
+ 	phy_exit(link->phy);
+ 	clk_disable_unprepare(link->clk);
++}
++
++static void cortina_pcie_drop_link(struct cortina_pcie_link *link)
++{
++	cortina_pcie_power_off(link);
+ 	cortina_pcie_free_link(link);
+ }
+ 
+@@ -1122,8 +1123,16 @@ setup_host:
+ 	if (ret)
+ 		goto remove_irq_domain;
+ 
+-	if (cp->park_link)
++	if (cp->park_link) {
++		/* The link can fail during the PCI scan without failing the scan. */
++		if (!cortina_pcie_link_up(pci)) {
++			cp->link->lost = true;
++			dw_pcie_host_deinit(&pci->pp);
++			ret = -ENOLINK;
++			goto remove_irq_domain;
++		}
+ 		dev_info(dev, "registered host on retained link\n");
++	}
+ 	return 0;
+ 
+ remove_irq_domain:
+@@ -1133,14 +1142,13 @@ setup_failed:
+ 	if (cp->park_link)
+ 		return dev_err_probe(dev, ret, "retained host initialization\n");
+ power_off:
+-	cortina_pcie_assert_perst(cp->link);
+-	reset_control_assert(cp->link->reset);
+-	phy_power_off(cp->link->phy);
++	cortina_pcie_power_off(cp->link);
++	goto report;
+ exit_phy:
+ 	phy_exit(cp->link->phy);
+ disable_clk:
+-	reset_control_assert(cp->link->reset);
+ 	clk_disable_unprepare(cp->link->clk);
++report:
+ 	return dev_err_probe(dev, ret, "host initialization\n");
+ }
+ 
+@@ -1166,7 +1174,7 @@ static int cortina_pcie_probe(struct pla
+ 	cp->dbi_phys = res->start;
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "config");
+-	if (!res || resource_size(res) < PCI_CFG_SPACE_EXP_SIZE)
++	if (!res || resource_size(res) != PCI_CFG_SPACE_EXP_SIZE)
+ 		return dev_err_probe(dev, -EINVAL, "invalid config window\n");
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "app");
+@@ -1226,7 +1234,7 @@ static void cortina_pcie_remove(struct p
+ 	dw_pcie_host_deinit(&cp->pci.pp);
+ 	irq_domain_remove(cp->intx_domain);
+ 	if (!cp->park_link)
+-		cortina_pcie_power_off(cp);
++		cortina_pcie_power_off(cp->link);
+ 	cortina_pcie_release_link(cp);
+ }
+ 
+@@ -1300,6 +1308,7 @@ static int __init cortina_pcie_init(void
+ 
+ unregister_reboot:
+ 	unregister_reboot_notifier(&cortina_pcie_reboot_nb);
++	cortina_pcie_drop_parked_links(NULL);
+ unregister_bus:
+ 	bus_unregister_notifier(&platform_bus_type, &cortina_pcie_bus_nb);
+ 	return ret;

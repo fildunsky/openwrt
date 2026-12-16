@@ -1,0 +1,29 @@
+From 538dbaa9de4534c8608c2dbe74dc264b3602e37c Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 06:04:47 +0300
+Subject: [PATCH] PCI: cs7542: require the reset framework
+
+The host needs an exclusive controller reset on every fresh
+probe. Without RESET_CONTROLLER that request always fails.
+Keep the GPIO reset selection conditional on GPIOLIB.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/Kconfig | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -96,10 +96,10 @@ config PCIE_BT1
+ config PCIE_CS7542
+ 	tristate "Cortina Systems CS7542 PCIe controller"
+ 	depends on ARM || COMPILE_TEST
+-	depends on OF && HAS_IOMEM && PCI_MSI && COMMON_CLK
++	depends on OF && HAS_IOMEM && PCI_MSI && COMMON_CLK && RESET_CONTROLLER
+ 	select PCIE_DW_HOST
+ 	select GENERIC_PHY
+-	select RESET_GPIO if GPIOLIB && RESET_CONTROLLER
++	select RESET_GPIO if GPIOLIB
+ 	help
+ 	  Enable the DesignWare PCIe host controllers on Cortina CS7542.
+ 	  The global clock/reset provider and a generic PHY are required.

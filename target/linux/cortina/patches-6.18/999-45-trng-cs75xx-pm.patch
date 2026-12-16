@@ -1,0 +1,242 @@
+From 3666e43bcd19f64ce4fdd341c24557b3f0eeca71 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 13:11:02 +0300
+Subject: [PATCH] hwrng: cs75xx: finish commands on suspend and teardown
+
+Wait for the last command before sleep, deselection or removal.
+A failed init does not trigger the hwrng cleanup callback, so
+also drain after unregister and on probe failure. Reseed the
+active generator on resume and block reads if reseeding fails.
+
+Return a signed result for both partial reads and errors.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/char/hw_random/cs75xx-trng.c | 133 ++++++++++++++++++++++-----
+ 1 file changed, 110 insertions(+), 23 deletions(-)
+
+--- a/drivers/char/hw_random/cs75xx-trng.c
++++ b/drivers/char/hw_random/cs75xx-trng.c
+@@ -15,12 +15,14 @@
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ 
+ #define TRNG_CTRL		0x00
+ #define TRNG_CTRL_GEN_NEW	BIT(0)
+@@ -45,6 +47,10 @@ struct cs75xx_trng {
+ 	struct hwrng rng;
+ 	void __iomem *base;
+ 	struct regmap *global;
++	/* Serialize system sleep with hwrng reads and source changes. */
++	struct mutex lock;
++	bool active;
++	bool suspended;
+ 	bool pending;
+ };
+ 
+@@ -53,44 +59,84 @@ static int cs75xx_trng_wait(struct cs75x
+ 	u32 val;
+ 	int ret;
+ 
++	if (!t->pending)
++		return 0;
++
+ 	ret = readl_poll_timeout(t->base + TRNG_IRQ_STAT, val,
+ 				 val & TRNG_IRQ_DONE, TRNG_POLL_US, TRNG_TIMEOUT_US);
+-	if (!ret)
+-		writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
+-	return ret;
++	if (ret)
++		return ret;
++
++	writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
++	t->pending = false;
++	return 0;
+ }
+ 
+-static int cs75xx_trng_init(struct hwrng *rng)
++static int cs75xx_trng_reseed(struct cs75xx_trng *t)
+ {
+-	struct cs75xx_trng *t = container_of(rng, struct cs75xx_trng, rng);
+ 	int ret;
+ 
+ 	ret = regmap_set_bits(t->global, GLOBAL_SCRATCH, GLOBAL_SCRATCH_TRNG);
+ 	if (ret)
+ 		return ret;
+-	/* Reselection can follow a read or a reseed which is still busy. */
+-	if (t->pending) {
+-		ret = cs75xx_trng_wait(t);
+-		if (ret)
+-			return ret;
+-	}
++
++	/* A timed-out command can still complete after a source change. */
++	ret = cs75xx_trng_wait(t);
++	if (ret)
++		return ret;
+ 
+ 	writel(0, t->base + TRNG_IRQ_EN);
+ 	writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
+-	t->pending = true;
+ 	writel(TRNG_CTRL_RESEED, t->base + TRNG_CTRL);
+-	ret = cs75xx_trng_wait(t);
+-	if (!ret)
+-		t->pending = false;
++	t->pending = true;
++	return cs75xx_trng_wait(t);
++}
++
++static int cs75xx_trng_init(struct hwrng *rng)
++{
++	struct cs75xx_trng *t = container_of(rng, struct cs75xx_trng, rng);
++	int ret;
++
++	guard(mutex)(&t->lock);
++	if (t->suspended)
++		return -EBUSY;
++
++	ret = cs75xx_trng_reseed(t);
++	t->active = !ret;
+ 	return ret;
+ }
+ 
++static void cs75xx_trng_cleanup(struct hwrng *rng)
++{
++	struct cs75xx_trng *t = container_of(rng, struct cs75xx_trng, rng);
++
++	guard(mutex)(&t->lock);
++	t->active = false;
++	if (cs75xx_trng_wait(t))
++		pr_warn("%s: command still pending on deselection\n", rng->name);
++}
++
++/* Also covers a failed init, for which hwrng never calls cleanup. */
++static void cs75xx_trng_drain(void *data)
++{
++	struct cs75xx_trng *t = data;
++
++	if (cs75xx_trng_wait(t))
++		pr_warn("%s: command still pending on removal\n", t->rng.name);
++}
++
+ static int cs75xx_trng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
+ {
+ 	struct cs75xx_trng *t = container_of(rng, struct cs75xx_trng, rng);
+ 	u32 data[TRNG_WORDS];
+ 	size_t done = 0;
+-	int i, ret;
++	int i, ret = 0;
++
++	guard(mutex)(&t->lock);
++	if (t->suspended)
++		return -EBUSY;
++	if (!t->active)
++		return -EIO;
+ 
+ 	while (done < max) {
+ 		size_t n = min(max - done, sizeof(data));
+@@ -103,18 +149,15 @@ static int cs75xx_trng_read(struct hwrng
+ 
+ 		if (wait) {
+ 			ret = cs75xx_trng_wait(t);
++			if (ret)
++				break;
+ 		} else {
+ 			if (!(readl(t->base + TRNG_IRQ_STAT) & TRNG_IRQ_DONE))
+ 				break;
+ 			writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
+-			ret = 0;
+-		}
+-		if (ret) {
+-			memzero_explicit(data, sizeof(data));
+-			return done ? done : ret;
++			t->pending = false;
+ 		}
+ 
+-		t->pending = false;
+ 		for (i = 0; i < TRNG_WORDS; i++)
+ 			data[i] = readl(t->base + TRNG_DATA + 4 * i);
+ 		memcpy((u8 *)buf + done, data, n);
+@@ -125,9 +168,41 @@ static int cs75xx_trng_read(struct hwrng
+ 	}
+ 
+ 	memzero_explicit(data, sizeof(data));
+-	return done;
++	return done ? (int)done : ret;
++}
++
++static int cs75xx_trng_suspend(struct device *dev)
++{
++	struct cs75xx_trng *t = dev_get_drvdata(dev);
++	int ret;
++
++	guard(mutex)(&t->lock);
++	ret = cs75xx_trng_wait(t);
++	if (ret)
++		return ret;
++
++	t->suspended = true;
++	return 0;
+ }
+ 
++static int cs75xx_trng_resume(struct device *dev)
++{
++	struct cs75xx_trng *t = dev_get_drvdata(dev);
++	int ret;
++
++	guard(mutex)(&t->lock);
++	t->suspended = false;
++	if (!t->active)
++		return 0;
++
++	ret = cs75xx_trng_reseed(t);
++	if (ret)
++		t->active = false;
++	return ret;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(cs75xx_trng_pm_ops, cs75xx_trng_suspend, cs75xx_trng_resume);
++
+ /* A0 ring reseeding is affected by vendor erratum 28891. Do not replace
+  * the entropy source with the vendor's RTC/timer-derived nonce workaround.
+  */
+@@ -171,11 +246,22 @@ static int cs75xx_trng_probe(struct plat
+ 	if (ret)
+ 		return ret;
+ 
++	ret = devm_mutex_init(dev, &t->lock);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, t);
+ 	t->rng.name = dev_name(dev);
+ 	t->rng.init = cs75xx_trng_init;
++	t->rng.cleanup = cs75xx_trng_cleanup;
+ 	t->rng.read = cs75xx_trng_read;
+ 	t->rng.quality = 512;
+ 
++	/* Release in reverse order, after the last hwrng user is gone. */
++	ret = devm_add_action_or_reset(dev, cs75xx_trng_drain, t);
++	if (ret)
++		return ret;
++
+ 	return devm_hwrng_register(dev, &t->rng);
+ }
+ 
+@@ -190,6 +276,7 @@ static struct platform_driver cs75xx_trn
+ 	.driver = {
+ 		.name = "cs75xx-trng",
+ 		.of_match_table = cs75xx_trng_of_match,
++		.pm = pm_sleep_ptr(&cs75xx_trng_pm_ops),
+ 	},
+ };
+ module_platform_driver(cs75xx_trng_driver);

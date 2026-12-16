@@ -1,0 +1,74 @@
+From b121640bc9ba30b97675e2f8479e1f3a62be1386 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 11:23:43 +0300
+Subject: [PATCH] ARM: goldengate: check secondary CPU startup conditions
+
+Honor a disabled SCU. Translate the secondary entry in XIP text
+using the ROM mapping, as the ARM PSCI startup path does.
+Reject attempts to offline a CPU until a shutdown and restart
+sequence is available, including system-wide CPU freezing.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ arch/arm/mach-goldengate/platsmp.c | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+--- a/arch/arm/mach-goldengate/platsmp.c
++++ b/arch/arm/mach-goldengate/platsmp.c
+@@ -20,6 +20,7 @@ static int cs75xx_boot_secondary(unsigne
+ 	struct device_node *np __free(device_node) = of_get_cpu_node(cpu, NULL);
+ 	const __be32 *prop;
+ 	void __iomem *release;
++	phys_addr_t entry;
+ 	u64 addr;
+ 	int len;
+ 
+@@ -40,7 +41,14 @@ static int cs75xx_boot_secondary(unsigne
+ 	if (!release)
+ 		return -ENOMEM;
+ 
+-	writel(__pa_symbol(secondary_startup_arm), release);
++#ifdef CONFIG_XIP_KERNEL
++	/* The entry point is in the ROM mapping, outside the linear map. */
++	entry = (unsigned long)secondary_startup_arm -
++		XIP_VIRT_ADDR(CONFIG_XIP_PHYS_ADDR) + CONFIG_XIP_PHYS_ADDR;
++#else
++	entry = __pa_symbol(secondary_startup_arm);
++#endif
++	writel(entry, release);
+ 	/* Flush the posted write before waking the secondary CPU. */
+ 	readl(release);
+ 	iounmap(release);
+@@ -56,7 +64,10 @@ static void __init cs75xx_smp_prepare_cp
+ {
+ 	struct device_node *np __free(device_node) =
+ 		of_find_compatible_node(NULL, NULL, "arm,cortex-a9-scu");
+-	void __iomem *scu_base = np ? of_iomap(np, 0) : NULL;
++	void __iomem *scu_base = NULL;
++
++	if (of_device_is_available(np))
++		scu_base = of_iomap(np, 0);
+ 
+ 	if (!scu_base) {
+ 		/* Do not release a secondary core without cache coherency. */
+@@ -69,9 +80,20 @@ static void __init cs75xx_smp_prepare_cp
+ 	iounmap(scu_base);
+ }
+ 
++#ifdef CONFIG_HOTPLUG_CPU
++static int cs75xx_cpu_disable(unsigned int cpu)
++{
++	/* Firmware only parks the secondary at boot. We cannot restart it. */
++	return -EOPNOTSUPP;
++}
++#endif
++
+ static const struct smp_operations cs75xx_smp_ops __initconst = {
+ 	.smp_prepare_cpus	= cs75xx_smp_prepare_cpus,
+ 	.smp_boot_secondary	= cs75xx_boot_secondary,
++#ifdef CONFIG_HOTPLUG_CPU
++	.cpu_disable		= cs75xx_cpu_disable,
++#endif
+ };
+ 
+ CPU_METHOD_OF_DECLARE(cs7542_smp, "cortina,cs7542-smp", &cs75xx_smp_ops);

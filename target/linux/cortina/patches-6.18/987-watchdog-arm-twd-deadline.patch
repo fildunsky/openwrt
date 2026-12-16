@@ -1,0 +1,251 @@
+From 3226dae7e0d081c0ece5a445cc90db97c6191b54 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 23:53:21 +0300
+Subject: [PATCH] watchdog: arm_twd: preserve deadlines over rate transitions
+
+Limit hardware intervals to the capacity at the largest ARM
+clock rate. Use watchdog core pings for longer timeouts and
+recompute the remaining count at the end of each frequency
+change. Calibrate even when no CPU frequency policy exists.
+Honor nowayout when releasing a registered watchdog.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/watchdog/arm_twd_wdt.c | 94 ++++++++++++++++++++++------------
+ 1 file changed, 62 insertions(+), 32 deletions(-)
+
+--- a/drivers/watchdog/arm_twd_wdt.c
++++ b/drivers/watchdog/arm_twd_wdt.c
+@@ -71,7 +71,6 @@ struct twd_wdt {
+ 	struct notifier_block cpufreq_nb;
+ 	/* Fixed calibration reference: avoid rounding drift across transitions. */
+ 	unsigned long reference_rate;
+-	unsigned long max_rate;
+ 	unsigned int reference_freq;
+ 	atomic_t freq_changes;
+ 	bool freq_changing;
+@@ -89,6 +88,7 @@ struct twd_wdt {
+ 	s64 suspend_left;
+ 	u32 counter;
+ 	bool running;
++	bool registered;
+ 	bool reset;
+ };
+ 
+@@ -227,13 +227,24 @@ static void twd_wdt_cpu_calibrate(void *
+ 		wdt->sampled_rate = rate;
+ }
+ 
++/*
++ * The watchdog core supplies intermediate pings for long timeouts. Keep
++ * each individual load representable even at the highest input rate.
++ */
++static s64 twd_wdt_interval(struct twd_wdt *wdt)
++{
++	unsigned int limit = wdt->wdd.max_hw_heartbeat_ms / MSEC_PER_SEC;
++
++	return (s64)min(wdt->wdd.timeout, limit) * NSEC_PER_SEC;
++}
++
+ static void twd_wdt_set_armed(struct twd_wdt *wdt, bool armed)
+ {
+ 	guard(mutex)(&wdt->lock);
+ 
+ 	if (armed)
+ 		atomic64_set(&wdt->expires, ktime_get_ns() +
+-			     (s64)wdt->wdd.timeout * NSEC_PER_SEC);
++			     twd_wdt_interval(wdt));
+ 	/* Publish the deadline before the CPU PM notifier can see armed. */
+ 	smp_store_release(&wdt->armed, armed);
+ 	twd_wdt_call(wdt, armed ? twd_wdt_cpu_start : twd_wdt_cpu_stop);
+@@ -263,7 +274,7 @@ static int twd_wdt_ping(struct watchdog_
+ 		return 0;
+ 
+ 	atomic64_set(&wdt->expires, ktime_get_ns() +
+-		     (s64)wdd->timeout * NSEC_PER_SEC);
++		     twd_wdt_interval(wdt));
+ 	twd_wdt_call(wdt, twd_wdt_cpu_ping);
+ 
+ 	return 0;
+@@ -278,7 +289,7 @@ static int twd_wdt_set_timeout(struct wa
+ 	wdd->timeout = t;
+ 	if (wdt->armed)
+ 		atomic64_set(&wdt->expires, ktime_get_ns() +
+-			     (s64)t * NSEC_PER_SEC);
++			     twd_wdt_interval(wdt));
+ 
+ 	return 0;
+ }
+@@ -299,7 +310,8 @@ static unsigned int twd_wdt_get_timeleft
+ /*
+  * The TWD runs from the peripheral clock, which follows the CPU clock. While
+  * the rate goes up, count with the new rate already: the watchdog then just
+- * fires later than asked until the change is done.
++ * fires later than asked until the change is done. Recompute the remaining
++ * count at POST even if PRE already published the new frequency.
+  */
+ static int twd_wdt_clk_notify(struct notifier_block *nb, unsigned long event,
+ 			      void *data)
+@@ -326,7 +338,7 @@ static int twd_wdt_clk_notify(struct not
+ 
+ 	guard(mutex)(&wdt->lock);
+ 
+-	if (!rate || rate == wdt->rate)
++	if (!rate)
+ 		return NOTIFY_OK;
+ 
+ 	WRITE_ONCE(wdt->rate, rate);
+@@ -356,6 +368,10 @@ static int twd_wdt_cpufreq_notify(struct
+ 	guard(mutex)(&wdt->lock);
+ 
+ 	wdt->freq_changing = event == CPUFREQ_PRECHANGE;
++	/* CPU0 may acquire its first policy after calibration. */
++	if (wdt->reference_rate && !wdt->reference_freq && event == CPUFREQ_PRECHANGE)
++		wdt->reference_freq = freqs->old;
++
+ 	if (!wdt->reference_freq || !freqs->new ||
+ 	    (event == CPUFREQ_PRECHANGE && freqs->new <= freqs->old))
+ 		return NOTIFY_OK;
+@@ -363,7 +379,7 @@ static int twd_wdt_cpufreq_notify(struct
+ 	/* Failed transitions are reported as a second, reverse transition. */
+ 	rate = mul_u64_u64_div_u64(wdt->reference_rate, freqs->new,
+ 				   wdt->reference_freq);
+-	if (!rate || rate == wdt->rate)
++	if (!rate)
+ 		return NOTIFY_OK;
+ 
+ 	WRITE_ONCE(wdt->rate, rate);
+@@ -381,22 +397,41 @@ static void twd_wdt_remove_cpufreq_notif
+ 				    CPUFREQ_TRANSITION_NOTIFIER);
+ }
+ 
++static int twd_wdt_calibrate(struct device *dev, struct twd_wdt *wdt, int seq)
++{
++	guard(mutex)(&wdt->lock);
++
++	if (wdt->freq_changing || seq != atomic_read(&wdt->freq_changes))
++		return -EPROBE_DEFER;
++
++	twd_wdt_call(wdt, twd_wdt_cpu_calibrate);
++	if (!wdt->sampled_rate)
++		return dev_err_probe(dev, -EINVAL, "failed to calibrate watchdog clock\n");
++	if (seq != atomic_read(&wdt->freq_changes))
++		return -EPROBE_DEFER;
++
++	wdt->reference_rate = wdt->sampled_rate;
++	WRITE_ONCE(wdt->rate, wdt->sampled_rate);
++	return 0;
++}
++
+ static int twd_wdt_init_cpufreq(struct device *dev, struct twd_wdt *wdt)
+ {
+ 	struct cpufreq_policy *policy;
+-	u64 max_rate;
+ 	unsigned long rate;
+-	unsigned int freq, max_freq;
++	unsigned int freq;
+ 	int ret, seq, attempt;
+ 	bool retry;
+ 
+ 	if (!IS_ENABLED(CONFIG_CPU_FREQ))
+-		return dev_err_probe(dev, -EOPNOTSUPP,
+-				     "no clock and CPU frequency support is disabled\n");
++		return twd_wdt_calibrate(dev, wdt, 0);
+ 
+ 	wdt->cpufreq_nb.notifier_call = twd_wdt_cpufreq_notify;
+ 	ret = cpufreq_register_notifier(&wdt->cpufreq_nb,
+ 					CPUFREQ_TRANSITION_NOTIFIER);
++	/* cpufreq can also be disabled on the kernel command line. */
++	if (ret == -EINVAL)
++		return twd_wdt_calibrate(dev, wdt, 0);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to register CPU frequency notifier\n");
+ 
+@@ -405,18 +440,13 @@ static int twd_wdt_init_cpufreq(struct d
+ 		return ret;
+ 
+ 	/* A transition may have begun before we registered and missed PRE. */
++	seq = atomic_read(&wdt->freq_changes);
+ 	policy = cpufreq_cpu_get(TWD_WDT_CPU);
+ 	if (!policy)
+-		return dev_err_probe(dev, -EPROBE_DEFER,
+-				     "CPU frequency policy is unavailable\n");
++		return twd_wdt_calibrate(dev, wdt, seq);
+ 	wait_event(policy->transition_wait, !READ_ONCE(policy->transition_ongoing));
+ 	cpufreq_cpu_put(policy);
+ 
+-	max_freq = cpufreq_get_hw_max_freq(TWD_WDT_CPU);
+-	if (!max_freq)
+-		return dev_err_probe(dev, -EPROBE_DEFER,
+-				     "maximum CPU frequency is unavailable\n");
+-
+ 	for (attempt = 0; attempt < 3; attempt++) {
+ 		seq = atomic_read(&wdt->freq_changes);
+ 		/* May notify transitions itself: never call with lock held. */
+@@ -440,12 +470,6 @@ static int twd_wdt_init_cpufreq(struct d
+ 		scoped_guard(mutex, &wdt->lock) {
+ 			if (wdt->freq_changing || seq != atomic_read(&wdt->freq_changes))
+ 				break;
+-			/* Bound the advertised timeout at the highest CPU rate. */
+-			max_rate = mul_u64_u64_div_u64(rate, max(max_freq, freq), freq);
+-			if (max_rate >= ULONG_MAX)
+-				return dev_err_probe(dev, -EINVAL,
+-						     "watchdog clock rate is too high\n");
+-			wdt->max_rate = max_rate + 1;
+ 			wdt->reference_freq = freq;
+ 			wdt->reference_rate = rate;
+ 			WRITE_ONCE(wdt->rate, rate);
+@@ -511,11 +535,14 @@ static const struct watchdog_info twd_wd
+ 	.identity	= "ARM TWD watchdog",
+ };
+ 
+-/* A watchdog left running would not be pinged any more */
+ static void twd_wdt_disable(void *data)
+ {
+ 	struct twd_wdt *wdt = data;
+ 
++	/* Registration failure still needs to unwind bootloader takeover. */
++	if (wdt->registered && test_bit(WDOG_NO_WAY_OUT, &wdt->wdd.status))
++		return;
++
+ 	twd_wdt_set_armed(wdt, false);
+ }
+ 
+@@ -565,7 +592,6 @@ static int twd_wdt_probe(struct platform
+ 			return dev_err_probe(dev, -EINVAL, "clock rate is zero\n");
+ 		}
+ 
+-		wdt->max_rate = wdt->rate;
+ 		wdt->clk_nb.notifier_call = twd_wdt_clk_notify;
+ 		ret = devm_clk_notifier_register(dev, clk, &wdt->clk_nb);
+ 		clk_rate_exclusive_put(clk);
+@@ -582,10 +608,13 @@ static int twd_wdt_probe(struct platform
+ 	wdt->wdd.ops = &twd_wdt_ops;
+ 	wdt->wdd.parent = dev;
+ 	wdt->wdd.min_timeout = 1;
+-	wdt->wdd.max_timeout = div_u64((u64)U32_MAX * (TWD_WDT_PRESCALE + 1),
+-				       wdt->max_rate);
+-	wdt->wdd.timeout = min_t(unsigned int, TWD_WDT_DEFAULT_TIMEOUT,
+-				 wdt->wdd.max_timeout);
++	/*
++	 * On 32-bit ARM the input rate cannot exceed U32_MAX Hz. At that
++	 * rate a full counter lasts exactly one prescaler period in seconds.
++	 * The initial rate is not an upper bound after a clock transition.
++	 */
++	wdt->wdd.max_hw_heartbeat_ms = (TWD_WDT_PRESCALE + 1) * MSEC_PER_SEC;
++	wdt->wdd.timeout = TWD_WDT_DEFAULT_TIMEOUT;
+ 	watchdog_init_timeout(&wdt->wdd, timeout, dev);
+ 	watchdog_set_nowayout(&wdt->wdd, nowayout);
+ 	watchdog_stop_on_reboot(&wdt->wdd);
+@@ -623,8 +652,9 @@ static int twd_wdt_probe(struct platform
+ 	if (ret)
+ 		return ret;
+ 
+-	dev_dbg(dev, "timeout %u s (max %u s), clock %lu Hz\n",
+-		wdt->wdd.timeout, wdt->wdd.max_timeout, wdt->rate);
++	wdt->registered = true;
++	dev_dbg(dev, "timeout %u s, clock %lu Hz\n",
++		wdt->wdd.timeout, READ_ONCE(wdt->rate));
+ 
+ 	return 0;
+ }

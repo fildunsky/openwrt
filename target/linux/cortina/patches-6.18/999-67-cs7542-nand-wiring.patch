@@ -1,0 +1,63 @@
+From 51eb03ad2b58db34e76889a5a2500b1b125bdfe2 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 19:14:51 +0300
+Subject: [PATCH] mtd: rawnand: cs7542: check chip select and controller wiring
+
+Require a single chip select. Reject unsupported GPIO wiring
+and external ECC engines instead of using the native R/B signal
+and integrated ECC unconditionally.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/cs752x_nand.c | 33 ++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+--- a/drivers/mtd/nand/raw/cs752x_nand.c
++++ b/drivers/mtd/nand/raw/cs752x_nand.c
+@@ -826,6 +826,32 @@ static void cs752x_nand_detach(struct cs
+ 	nand_get_data_buf(&h->chip);
+ }
+ 
++static int cs752x_nand_check_wiring(struct device_node *controller,
++				    struct device_node *flash)
++{
++	u32 rb;
++
++	if (of_property_present(flash, "rb-gpios") ||
++	    of_property_present(flash, "wp-gpios"))
++		return -EOPNOTSUPP;
++
++	/* The status register samples a single native R/B input. */
++	if (of_property_present(flash, "nand-rb") &&
++	    (of_property_count_u32_elems(flash, "nand-rb") != 1 ||
++	     of_property_read_u32(flash, "nand-rb", &rb) || rb))
++		return -EINVAL;
++
++	if (of_property_present(flash, "nand-ecc-engine")) {
++		struct device_node *engine __free(device_node) =
++			of_parse_phandle(flash, "nand-ecc-engine", 0);
++
++		if (engine != controller)
++			return -EOPNOTSUPP;
++	}
++
++	return 0;
++}
++
+ static int cs752x_nand_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -848,6 +874,13 @@ static int cs752x_nand_probe(struct plat
+ 	flash = of_get_next_available_child(dev->of_node, NULL);
+ 	if (!flash || !of_node_name_eq(flash, "nand"))
+ 		return dev_err_probe(dev, -ENODEV, "missing NAND chip node\n");
++	err = cs752x_nand_check_wiring(dev->of_node, flash);
++	if (err)
++		return dev_err_probe(dev, err, "unsupported NAND wiring or ECC engine\n");
++
++	if (of_property_count_u32_elems(flash, "reg") != 1)
++		return dev_err_probe(dev, -EINVAL, "expected one NAND chip select\n");
++
+ 	err = of_property_read_u32(flash, "reg", &cs);
+ 	if (err || cs > 1)
+ 		return dev_err_probe(dev, -EINVAL, "invalid chip select\n");

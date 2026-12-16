@@ -1,0 +1,90 @@
+From 7d74a2a6babe0527cf68d402ff8d38a1d5f55e85 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 00:17:07 +0300
+Subject: [PATCH] net: cortina: batch RX pool refills
+
+Keep shared refill fields with their lock. Publish a bounded group
+of addresses per pool before handing the FIFO to another pool.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 41 +++++++++++++++---------
+ 1 file changed, 26 insertions(+), 15 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -322,13 +322,13 @@ struct cs_ne {
+ 	u8 addresses[CS_NE_PORTS][ETH_ALEN];
+ 	unsigned int random_addresses;
+ 	struct cs_ne_txq txq;
+-	struct list_head rx_pending[CS_NE_PORTS];
+-	unsigned long rx_pending_pools;
+-	unsigned int rx_next_pool;
+ 	/* Nested inside rx_lock only when handing a buffer to the QM. */
+ 	struct cs_ne_rx_pool rx_pool[CS_NE_PORTS];
+ 	/* Serializes pending lists, FIFO writes and refill work. */
+ 	spinlock_t rx_lock;
++	struct list_head rx_pending[CS_NE_PORTS];
++	unsigned long rx_pending_pools;
++	unsigned int rx_next_pool;
+ 	struct delayed_work rx_retry;
+ 	bool rx_stopping;
+ 	bool hw_active;
+@@ -666,13 +666,24 @@ static void cs_ne_rx_enqueue(struct cs_n
+ 	ne->rx_pending_pools |= BIT(buf->pool);
+ }
+ 
+-static void cs_ne_qm_push_buffer(struct cs_ne *ne, struct cs_ne_rx_buf *buf)
++static unsigned int cs_ne_qm_push_batch(struct cs_ne *ne, unsigned int pool,
++					unsigned int limit)
+ {
++	struct list_head *pending = &ne->rx_pending[pool];
++	unsigned int count = 0;
++	struct cs_ne_rx_buf *buf;
++
+ 	lockdep_assert_held(&ne->rx_lock);
+-	guard(spinlock)(&ne->rx_pool[buf->pool].lock);
+-	list_del_init(&buf->pending);
+-	buf->state = CS_NE_RX_HW;
+-	qm_wr(ne, QM_CPU_PATH_LINUX_SDRAM_ADDR(buf->pool), lower_32_bits(buf->dma));
++	guard(spinlock)(&ne->rx_pool[pool].lock);
++	while (count < limit && !list_empty(pending)) {
++		buf = list_first_entry(pending, struct cs_ne_rx_buf, pending);
++		list_del_init(&buf->pending);
++		buf->state = CS_NE_RX_HW;
++		qm_wr(ne, QM_CPU_PATH_LINUX_SDRAM_ADDR(pool), lower_32_bits(buf->dma));
++		count++;
++	}
++
++	return count;
+ }
+ 
+ static void cs_ne_rx_kick_locked(struct cs_ne *ne)
+@@ -686,8 +697,7 @@ static void cs_ne_rx_kick_locked(struct
+ 	if (ne->rx_stopping)
+ 		return;
+ 	while (budget && ne->rx_pending_pools) {
+-		struct cs_ne_rx_buf *buf;
+-		unsigned int pool;
++		unsigned int pool, limit, sent;
+ 
+ 		if (!slots) {
+ 			u32 status = qm_rd(ne, QM_CPU_PATH_STATUS_0);
+@@ -705,11 +715,12 @@ static void cs_ne_rx_kick_locked(struct
+ 		if (pool == CS_NE_PORTS)
+ 			pool = __ffs(ne->rx_pending_pools);
+ 
+-		buf = list_first_entry(&ne->rx_pending[pool], struct cs_ne_rx_buf,
+-				       pending);
+-		cs_ne_qm_push_buffer(ne, buf);
+-		slots--;
+-		budget--;
++		/* Limit lock hold time and rotate across backlogged pools. */
++		limit = min(slots, budget);
++		sent = cs_ne_qm_push_batch(ne, pool, min_t(unsigned int, limit,
++							   CS_NE_RX_PUBLISH_BATCH));
++		slots -= sent;
++		budget -= sent;
+ 		if (list_empty(&ne->rx_pending[pool]))
+ 			ne->rx_pending_pools &= ~BIT(pool);
+ 		ne->rx_next_pool = (pool + 1) % CS_NE_PORTS;

@@ -1,0 +1,81 @@
+From 2a335999156652366d3d471f00524d50329dfeea Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 02:34:14 +0300
+Subject: [PATCH] i2c: cs75xx: preserve adapter timeouts across transfers
+
+A zero readl_poll_timeout() timeout disables expiry. Return a
+timeout before touching the controller in this case. Convert
+jiffies to microseconds in 64 bits so configured values longer
+than about 71 minutes do not wrap. Use the same timeout sample
+for every message in a combined transfer.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/i2c/busses/i2c-cs75xx.c | 20 +++++++++++++++-----
+ 1 file changed, 15 insertions(+), 5 deletions(-)
+
+--- a/drivers/i2c/busses/i2c-cs75xx.c
++++ b/drivers/i2c/busses/i2c-cs75xx.c
+@@ -17,6 +17,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/jiffies.h>
++#include <linux/math.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+@@ -217,7 +219,7 @@ static irqreturn_t cs75xx_i2c_isr(int ir
+ }
+ 
+ static int cs75xx_i2c_xfer_msg(struct cs75xx_i2c *i2c, struct i2c_msg *msg,
+-			       bool last)
++			       unsigned long timeout, bool last)
+ {
+ 	unsigned long time_left;
+ 
+@@ -233,7 +235,7 @@ static int cs75xx_i2c_xfer_msg(struct cs
+ 	       i2c->base + CS75XX_I2C_CTRL);
+ 	spin_unlock_irq(&i2c->lock);
+ 
+-	time_left = wait_for_completion_timeout(&i2c->done, i2c->adap.timeout);
++	time_left = wait_for_completion_timeout(&i2c->done, timeout);
+ 	if (!time_left) {
+ 		spin_lock_irq(&i2c->lock);
+ 		i2c->state = CS75XX_I2C_IDLE;
+@@ -251,6 +253,8 @@ static int cs75xx_i2c_xfer(struct i2c_ad
+ {
+ 	struct cs75xx_i2c *i2c = i2c_get_adapdata(adap);
+ 	const u16 allowed = I2C_M_RD | I2C_M_DMA_SAFE | I2C_CLIENT_PEC;
++	int timeout = READ_ONCE(adap->timeout);
++	u64 timeout_us;
+ 	u32 val;
+ 	int i, ret;
+ 
+@@ -262,17 +266,23 @@ static int cs75xx_i2c_xfer(struct i2c_ad
+ 			return -EINVAL;
+ 	}
+ 
++	/* A zero polling timeout would wait forever for a busy bus. */
++	if (timeout <= 0)
++		return -ETIMEDOUT;
++
++	/* jiffies_to_usecs() truncates long adapter timeouts to 32 bits. */
++	timeout_us = DIV_ROUND_UP_ULL((u64)timeout * USEC_PER_SEC, HZ);
++
+ 	/* Another master may hold the bus for a whole transfer */
+ 	if (readl_poll_timeout(i2c->base + CS75XX_I2C_ACK, val,
+-			       !(val & CS75XX_I2C_ACK_BUSY), 100,
+-			       jiffies_to_usecs(adap->timeout))) {
++			       !(val & CS75XX_I2C_ACK_BUSY), 100, timeout_us)) {
+ 		cs75xx_i2c_reset(i2c);
+ 		if (readl(i2c->base + CS75XX_I2C_ACK) & CS75XX_I2C_ACK_BUSY)
+ 			return -EBUSY;
+ 	}
+ 
+ 	for (i = 0; i < num; i++) {
+-		ret = cs75xx_i2c_xfer_msg(i2c, &msgs[i], i == num - 1);
++		ret = cs75xx_i2c_xfer_msg(i2c, &msgs[i], timeout, i == num - 1);
+ 		if (ret)
+ 			return ret;
+ 	}

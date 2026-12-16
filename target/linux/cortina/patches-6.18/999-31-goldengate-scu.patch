@@ -1,0 +1,31 @@
+From b188bd0a5162cc85611f90c4e839b9811aee2667 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 08:57:48 +0300
+Subject: [PATCH] ARM: goldengate: scope the SCU node reference
+
+Use the same OF cleanup as the secondary CPU boot path. Keep the
+fallback to one CPU if the SCU registers cannot be mapped.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ arch/arm/mach-goldengate/platsmp.c | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+--- a/arch/arm/mach-goldengate/platsmp.c
++++ b/arch/arm/mach-goldengate/platsmp.c
+@@ -54,12 +54,10 @@ static int cs75xx_boot_secondary(unsigne
+ 
+ static void __init cs75xx_smp_prepare_cpus(unsigned int max_cpus)
+ {
+-	struct device_node *np;
+-	void __iomem *scu_base;
++	struct device_node *np __free(device_node) =
++		of_find_compatible_node(NULL, NULL, "arm,cortex-a9-scu");
++	void __iomem *scu_base = np ? of_iomap(np, 0) : NULL;
+ 
+-	np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-scu");
+-	scu_base = np ? of_iomap(np, 0) : NULL;
+-	of_node_put(np);
+ 	if (!scu_base) {
+ 		/* Do not release a secondary core without cache coherency. */
+ 		pr_err("failed to map SCU, disabling SMP\n");

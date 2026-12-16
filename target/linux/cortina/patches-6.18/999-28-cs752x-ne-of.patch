@@ -1,0 +1,68 @@
+From 2e6b302f628169895a645850afaeb636824b213d Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 08:57:46 +0300
+Subject: [PATCH] net: cs752x: use scoped OF references during probe
+
+Manage the queue memory node and the port iterator with OF cleanup
+helpers. Keep the port's own reference for phylink. Report a port
+failure through dev_err_probe() so deferred probes stay quiet.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 22 ++++++++--------------
+ 1 file changed, 8 insertions(+), 14 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -477,19 +477,17 @@ static void cs_ne_xram_init(struct cs_ne
+ 
+ static int cs_ne_check_reserved_memory(struct cs_ne *ne)
+ {
+-	struct device_node *np;
++	struct device_node *np __free(device_node) =
++		of_parse_phandle(ne->dev->of_node, "memory-region", 0);
+ 	struct reserved_mem *rmem;
+-	bool no_map;
+ 
+-	np = of_parse_phandle(ne->dev->of_node, "memory-region", 0);
+ 	if (!np)
+ 		return dev_err_probe(ne->dev, -EINVAL, "QM reserved memory is required\n");
+ 	rmem = of_reserved_mem_lookup(np);
+-	no_map = of_property_read_bool(np, "no-map");
+-	of_node_put(np);
+-	/* Only the 512 MiB DDR layout is currently verified on CS7542. */
+-	if (!rmem || !no_map)
++	if (!rmem || !of_property_read_bool(np, "no-map"))
+ 		return dev_err_probe(ne->dev, -EINVAL, "QM requires unmapped memory\n");
++
++	/* Only the 512 MiB DDR layout is currently verified on CS7542. */
+ 	if (rmem->base != 0x1c000000 || rmem->size != SZ_64M)
+ 		return dev_err_probe(ne->dev, -EINVAL, "unsupported QM DDR reservation\n");
+ 	return 0;
+@@ -2137,7 +2135,6 @@ static void __iomem *cs_ne_iomap(struct
+ static int cs_ne_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+-	struct device_node *np;
+ 	unsigned int ports;
+ 	int ret, i, nports = 0;
+ 	struct cs_ne *ne;
+@@ -2255,15 +2252,12 @@ static int cs_ne_probe(struct platform_d
+ 		return dev_err_probe(dev, ret, "FE init failed\n");
+ 
+ 	/* phylink_create() and destroy() may acquire RTNL themselves. */
+-	for_each_available_child_of_node(dev->of_node, np) {
++	for_each_available_child_of_node_scoped(dev->of_node, np) {
+ 		if (!of_node_name_eq(np, "ethernet-port"))
+ 			continue;
+ 		ret = cs_ne_probe_port(ne, np);
+-		if (ret) {
+-			dev_err(dev, "%pOF: probe failed: %d\n", np, ret);
+-			of_node_put(np);
+-			return ret;
+-		}
++		if (ret)
++			return dev_err_probe(dev, ret, "%pOF: port probe failed\n", np);
+ 		nports++;
+ 	}
+ 	if (!nports)

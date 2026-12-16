@@ -1,0 +1,64 @@
+From c6f889d8bbddd920dd2e55f6ac6753da28fc5580 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 05:35:22 +0300
+Subject: [PATCH] dt-bindings: net: cortina: constrain CS7542 fixed links
+
+A fixed link must be available and respect the port speed limit.
+Exclude ambiguous PHY references and MAC delays that cannot be
+programmed on this controller.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/net/cortina,cs7542-ethernet.yaml | 34 +++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+--- a/Documentation/devicetree/bindings/net/cortina,cs7542-ethernet.yaml
++++ b/Documentation/devicetree/bindings/net/cortina,cs7542-ethernet.yaml
+@@ -144,6 +144,12 @@ $defs:
+       phy-mode:
+         enum: [rgmii, rgmii-id, rgmii-rxid, rgmii-txid]
+ 
++      phy-connection-type: false
++      phy: false
++      phy-device: false
++      rx-internal-delay-ps: false
++      tx-internal-delay-ps: false
++
+       managed:
+         const: auto
+ 
+@@ -173,6 +179,34 @@ $defs:
+     then:
+       required:
+         - phy-mode
++      properties:
++        fixed-link:
++          properties:
++            status:
++              const: okay
++      allOf:
++        - if:
++            required: [max-speed]
++            properties:
++              max-speed:
++                const: 10
++          then:
++            properties:
++              fixed-link:
++                properties:
++                  speed:
++                    const: 10
++        - if:
++            required: [max-speed]
++            properties:
++              max-speed:
++                const: 100
++          then:
++            properties:
++              fixed-link:
++                properties:
++                  speed:
++                    maximum: 100
+       oneOf:
+         - required: [phy-handle]
+         - required: [fixed-link]

@@ -1,0 +1,64 @@
+From 8f1abfb399e0cb2e20ecc83329bfe030fabc3b56 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 08:01:38 +0300
+Subject: [PATCH] dt-bindings: mtd: cortina: describe native ready and ECC
+
+Constrain the native ready input and the on-host algorithms.
+Account for the explicit ECC engine in preference to legacy
+mode selection.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/mtd/cortina,cs7542-nand.yaml     | 34 +++++++++++++------
+ 1 file changed, 23 insertions(+), 11 deletions(-)
+
+--- a/Documentation/devicetree/bindings/mtd/cortina,cs7542-nand.yaml
++++ b/Documentation/devicetree/bindings/mtd/cortina,cs7542-nand.yaml
+@@ -30,24 +30,36 @@ $defs:
+       reg:
+         maxItems: 1
+ 
++      nand-rb:
++        description: The single native ready/busy input is wired to the NAND.
++        items:
++          - const: 0
++
+     if:
+-      properties:
+-        nand-ecc-algo:
+-          const: hamming
+-        nand-ecc-mode:
+-          enum: [hw, hw_syndrome]
+-      required:
+-        - nand-ecc-algo
++      anyOf:
++        - required: [nand-ecc-engine]
++        - properties:
++            nand-ecc-mode:
++              enum: [hw, hw_syndrome]
+       not:
+         anyOf:
+           - required: [nand-use-soft-ecc-engine]
+           - required: [nand-no-ecc-engine]
+     then:
+       properties:
+-        nand-ecc-step-size:
+-          enum: [256, 512]
+-        nand-ecc-strength:
+-          const: 1
++        nand-ecc-algo:
++          enum: [hamming, bch]
++      if:
++        properties:
++          nand-ecc-algo:
++            const: hamming
++        required: [nand-ecc-algo]
++      then:
++        properties:
++          nand-ecc-step-size:
++            enum: [256, 512]
++          nand-ecc-strength:
++            const: 1
+ 
+ properties:
+   compatible:

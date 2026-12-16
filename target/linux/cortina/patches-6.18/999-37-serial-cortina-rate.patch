@@ -1,0 +1,62 @@
+From 42d7c14ab8465cefa1baebc4dba4ba3d277702c0 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 11:23:44 +0300
+Subject: [PATCH] serial: cortina: keep rounded rates within the baud limits
+
+Round the maximum the same way as the actual rate reported back
+to the TTY. Widen clock arithmetic before rounding to keep the
+divider valid for large input clocks.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 22 +++++++++++++---------
+ 1 file changed, 13 insertions(+), 9 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -295,19 +295,23 @@ static void cortina_uart_set_termios(str
+ 				     struct ktermios *termios,
+ 				     const struct ktermios *old)
+ {
+-	unsigned int baud, div, min_baud;
++	unsigned int baud, div, min_baud, max_baud;
+ 	u32 cfg;
+ 
+ 	/* No hardware flow control or mark/space parity support */
+ 	termios->c_cflag &= ~(CRTSCTS | CMSPAR);
+ 
+ 	/* Keep the frame time in range even with slow input clocks. */
+-	min_baud = DIV_ROUND_UP(port->uartclk, CORTINA_UART_DIV_MAX);
++	min_baud = DIV_ROUND_UP_ULL((u64)port->uartclk, CORTINA_UART_DIV_MAX);
++	/* Allow the rounded rate reported back to termios at divider 16. */
++	max_baud = DIV_ROUND_CLOSEST_ULL((u64)port->uartclk, CORTINA_UART_DIV_MIN);
+ 	baud = uart_get_baud_rate(port, termios, old,
+-				  max(CORTINA_UART_MIN_BAUD, min_baud),
+-				  port->uartclk / CORTINA_UART_DIV_MIN);
+-	div = DIV_ROUND_CLOSEST(port->uartclk, baud);
+-	baud = DIV_ROUND_CLOSEST(port->uartclk, div);
++				  max(CORTINA_UART_MIN_BAUD, min_baud), max_baud);
++	if (!baud)
++		return;
++
++	div = DIV_ROUND_CLOSEST_ULL((u64)port->uartclk, baud);
++	baud = DIV_ROUND_CLOSEST_ULL((u64)port->uartclk, div);
+ 
+ 	cfg = FIELD_PREP(CORTINA_UART_CFG_BAUD, div) | CORTINA_UART_CFG_EN |
+ 	      CORTINA_UART_CFG_RX_EN | CORTINA_UART_CFG_TX_EN;
+@@ -384,12 +388,12 @@ static int cortina_uart_poll_init(struct
+ 	cfg = readl(port->membase + CORTINA_UART_CFG);
+ 	div = FIELD_GET(CORTINA_UART_CFG_BAUD, cfg);
+ 	if (div >= CORTINA_UART_DIV_MIN)
+-		baud = DIV_ROUND_CLOSEST(port->uartclk, div);
++		baud = DIV_ROUND_CLOSEST_ULL((u64)port->uartclk, div);
+ 
+ 	if (baud < CORTINA_UART_MIN_BAUD) {
+ 		/* Use the serial core default if the line rate is unsupported. */
+-		div = DIV_ROUND_CLOSEST(port->uartclk, 9600);
+-		baud = DIV_ROUND_CLOSEST(port->uartclk, div);
++		div = DIV_ROUND_CLOSEST_ULL((u64)port->uartclk, 9600);
++		baud = DIV_ROUND_CLOSEST_ULL((u64)port->uartclk, div);
+ 		cfg = FIELD_PREP(CORTINA_UART_CFG_BAUD, div) |
+ 		      FIELD_PREP(CORTINA_UART_CFG_CHAR, 3);
+ 		writel(div / 2, port->membase + CORTINA_UART_RX_SAMPLE);

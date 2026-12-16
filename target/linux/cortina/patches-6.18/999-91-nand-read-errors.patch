@@ -1,0 +1,43 @@
+From e84954f9cc9e16b6eb1e252f5f914983484aceb1 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 08:01:37 +0300
+Subject: [PATCH] mtd: rawnand: handle early read termination
+
+An unsupported retry did not issue a command. Do not attempt
+to undo it unless an earlier retry changed the mode. Allow
+continuous reads to end early on a transfer error.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/nand_base.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+--- a/drivers/mtd/nand/raw/nand_base.c
++++ b/drivers/mtd/nand/raw/nand_base.c
+@@ -3552,11 +3552,10 @@ read_retry:
+ 
+ 			if (mtd->ecc_stats.failed - ecc_stats.failed) {
+ 				if (retry_mode + 1 < chip->read_retries) {
+-					retry_mode++;
+-					ret = nand_setup_read_retry(chip,
+-							retry_mode);
++					ret = nand_setup_read_retry(chip, retry_mode + 1);
+ 					if (ret < 0)
+ 						break;
++					retry_mode++;
+ 
+ 					/* Reset ecc_stats; retry */
+ 					mtd->ecc_stats = ecc_stats;
+@@ -3611,8 +3610,11 @@ read_retry:
+ 
+ 	nand_deselect_target(chip);
+ 
+-	if (WARN_ON_ONCE(chip->cont_read.ongoing))
++	if (chip->cont_read.ongoing) {
++		/* A transfer error can end the loop before the last page. */
++		WARN_ON_ONCE(ret >= 0);
+ 		chip->cont_read.ongoing = false;
++	}
+ 
+ 	ops->retlen = ops->len - (size_t) readlen;
+ 	if (oob)

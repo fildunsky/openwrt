@@ -1,0 +1,97 @@
+From 7e428c863b98402ede0472bab4d9ddf6b25c2744 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 15:36:43 +0300
+Subject: [PATCH] PCI: cs7542: monitor a retained link before enumeration
+
+Enable Link Down when the retained host has an interrupt handler.
+Restore the mask after reset. Leave an empty host available for
+later training. Decide whether to retain a link in stop_link,
+after the PCI core has finished removing devices. Also cover a
+cold probe that failed after the link came up.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 36 +++++++++++++++---------
+ 1 file changed, 23 insertions(+), 13 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -315,6 +315,17 @@ static void cortina_pcie_stop_link(struc
+ {
+ 	struct cortina_pcie *cp = to_cortina_pcie(pci);
+ 
++	/*
++	 * Host teardown reaches stop_link after the last rescan. A failed
++	 * first probe may also have trained the endpoint before unwinding.
++	 */
++	if (cortina_pcie_keep_link(cp)) {
++		guard(raw_spinlock_irqsave)(&cp->lock);
++
++		cp->park_link = cp->link_lost || cp->monitor_link ||
++				cortina_pcie_monitor_link(cp);
++	}
++
+ 	if (!cp->park_link)
+ 		cortina_pcie_disable_ltssm(cp);
+ }
+@@ -635,7 +646,8 @@ static int cortina_pcie_reset_root_port(
+ 	int ret;
+ 
+ 	mutex_lock(&cp->reset_lock);
+-	if (cp->removing || READ_ONCE(cp->link_lost)) {
++	/* An untrained port must stay available for a later rescan. */
++	if (cp->removing || !cortina_pcie_link_up(pci)) {
+ 		ret = -ENOLINK;
+ 		goto unlock_reset;
+ 	}
+@@ -727,7 +739,7 @@ finish:
+ 	cp->dbi_blocked = false;
+ 	WRITE_ONCE(cp->resetting, false);
+ 	if (!ret)
+-		writel(mask | cp->intx_enabled, cp->app + APP_INT_ENABLE);
++		writel(mask | INT_LINK_DOWN | cp->intx_enabled, cp->app + APP_INT_ENABLE);
+ 	raw_spin_unlock_irqrestore(&cp->lock, flags);
+ 	enable_irq(cp->irq);
+ 
+@@ -805,8 +817,10 @@ static int cortina_pcie_msi_init(struct
+ 		cortina_pcie_enable_msi_receiver(cp);
+ 	raw_spin_lock_irqsave(&cp->lock, flags);
+ 	WRITE_ONCE(cp->msi_ready, true);
+-	mask = readl(cp->app + APP_INT_ENABLE) | INT_MSI;
+-	writel(mask, cp->app + APP_INT_ENABLE);
++	if (!cp->link_lost) {
++		mask = readl(cp->app + APP_INT_ENABLE) | INT_MSI;
++		writel(mask, cp->app + APP_INT_ENABLE);
++	}
+ 	raw_spin_unlock_irqrestore(&cp->lock, flags);
+ 	return 0;
+ }
+@@ -1096,7 +1110,9 @@ setup_host:
+ 	if (ret)
+ 		goto setup_failed;
+ 
+-	writel(INT_ERR_MASK, cp->app + APP_INT_ENABLE);
++	/* A retained link is already live when the PCI scan starts. */
++	writel(INT_ERR_MASK | (cp->monitor_link ? INT_LINK_DOWN : 0),
++	       cp->app + APP_INT_ENABLE);
+ 	pci->pp.ops = &cortina_pcie_host_ops;
+ 	ret = dw_pcie_host_init(&pci->pp);
+ 	if (ret)
+@@ -1194,15 +1210,9 @@ static void cortina_pcie_remove(struct p
+ 	struct cortina_pcie *cp = platform_get_drvdata(pdev);
+ 
+ 	/* Let an active reset finish, then reject new ones during removal. */
+-	scoped_guard(mutex, &cp->reset_lock) {
+-		guard(raw_spinlock_irqsave)(&cp->lock);
+-
++	scoped_guard(mutex, &cp->reset_lock)
+ 		cp->removing = true;
+-		/* An empty port needs a fresh start, not a lost-link record. */
+-		cp->park_link = cortina_pcie_keep_link(cp) &&
+-				(cp->link_lost || cp->monitor_link ||
+-				 cortina_pcie_monitor_link(cp));
+-	}
++
+ 	dw_pcie_host_deinit(&cp->pci.pp);
+ 	irq_domain_remove(cp->intx_domain);
+ 	if (!cp->park_link)

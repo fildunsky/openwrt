@@ -1,0 +1,30 @@
+From 6fe44ae582404a5974a3db7105b55d62bc4c2f27 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 04:45:48 +0300
+Subject: [PATCH] PCI: cs7542: select the required SerDes provider
+
+The host only accepts the CS7542 SerDes. Select the matching
+PHY driver when the host is enabled.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/Kconfig | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+--- a/drivers/pci/controller/dwc/Kconfig
++++ b/drivers/pci/controller/dwc/Kconfig
+@@ -98,11 +98,12 @@ config PCIE_CS7542
+ 	depends on ARM || COMPILE_TEST
+ 	depends on OF && HAS_IOMEM && PCI_MSI && COMMON_CLK && RESET_CONTROLLER
+ 	select PCIE_DW_HOST
+-	select GENERIC_PHY
++	select PHY_CS7542_PCIE
+ 	select RESET_GPIO if GPIOLIB
+ 	help
+ 	  Enable the DesignWare PCIe host controllers on Cortina CS7542.
+-	  The global clock/reset provider and a generic PHY are required.
++	  Each port uses one lane of the CS7542 SerDes and the global
++	  clock and reset controllers.
+ 	  The application interrupt handles both legacy INTx and MSI.
+ 	  The module is called pcie-cs7542.
+ 

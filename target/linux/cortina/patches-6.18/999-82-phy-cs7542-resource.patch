@@ -1,0 +1,100 @@
+From b5e3f73ae5fb07edd5529ce6abfe95d77cc42cdb Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 04:45:47 +0300
+Subject: [PATCH] phy: cs7542: validate lane resources and pin the reference
+ rate
+
+Only the 24 MHz tuning table is available. Protect its clock
+from rate changes while the provider is bound. Reject short or
+unaligned register windows. Drain posted writes to each lane
+before releasing the corresponding global reset.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/phy/phy-cs7542-pcie.c | 28 +++++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 7 deletions(-)
+
+--- a/drivers/phy/phy-cs7542-pcie.c
++++ b/drivers/phy/phy-cs7542-pcie.c
+@@ -22,6 +22,7 @@
+ #define PHY_POR_N(p)	BIT(19 + (p) * 4)
+ #define PHY_CMU_OK	BIT(18)
+ #define PHY_STATUS_STRIDE 0x80
++#define SNOW_REG_SIZE	0x148
+ #define SNOW_COM_REG0	0x00
+ #define SNOW_REG0_CFG	0x00090006
+ #define SNOW_REG0_AHB_RESETN BIT(0)
+@@ -130,6 +131,7 @@ static int cs7542_phy_power_on(struct ph
+ 		writel(snow_phy_24mhz[i].val, lane->base + snow_phy_24mhz[i].off);
+ 	}
+ 	writel(SNOW_REG0_CFG | SNOW_REG0_AHB_RESETN, lane->base + SNOW_COM_REG0);
++	readl(lane->base + SNOW_COM_REG0);
+ 	ret = cs7542_phy_update(sd, PHY_CMU_RESETN(p), PHY_CMU_RESETN(p));
+ 	if (ret)
+ 		goto power_off;
+@@ -141,6 +143,7 @@ static int cs7542_phy_power_on(struct ph
+ 	}
+ 	writel(SNOW_LANE_REG0_CFG | SNOW_LANE_REG0_MASTER_RESETN,
+ 	       lane->base + SNOW_COM_LANE_REG0);
++	readl(lane->base + SNOW_COM_LANE_REG0);
+ 	ret = cs7542_phy_update(sd, PHY_LN0_RESETN(p), PHY_LN0_RESETN(p));
+ 	if (ret)
+ 		goto power_off;
+@@ -173,12 +176,22 @@ static struct phy *cs7542_phy_xlate(stru
+ 	return sd->lanes[args->args[0]].phy;
+ }
+ 
++static void __iomem *cs7542_phy_map(struct platform_device *pdev, unsigned int index,
++				    resource_size_t size)
++{
++	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, index);
++
++	if (!res || !IS_ALIGNED(res->start, sizeof(u32)) || resource_size(res) < size)
++		return IOMEM_ERR_PTR(-EINVAL);
++
++	return devm_ioremap_resource(&pdev->dev, res);
++}
++
+ static int cs7542_phy_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct phy_provider *provider;
+ 	struct cs7542_serdes *sd;
+-	unsigned long rate;
+ 	unsigned int id;
+ 	int ret, i;
+ 
+@@ -192,10 +205,10 @@ static int cs7542_phy_probe(struct platf
+ 	sd->ref = devm_clk_get(dev, NULL);
+ 	if (IS_ERR(sd->ref))
+ 		return dev_err_probe(dev, PTR_ERR(sd->ref), "reference clock\n");
+-	rate = clk_get_rate(sd->ref);
+-	if (!rate)
+-		return dev_err_probe(dev, -EPROBE_DEFER, "reference clock has no rate\n");
+-	if (rate != 24000000)
++	ret = devm_clk_rate_exclusive_get(dev, sd->ref);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot pin reference clock\n");
++	if (clk_get_rate(sd->ref) != 24000000)
+ 		return dev_err_probe(dev, -EINVAL, "only 24 MHz reference supported\n");
+ 	ret = regmap_read(sd->global, GLOBAL_JTAG_ID, &id);
+ 	if (ret)
+@@ -212,7 +225,8 @@ static int cs7542_phy_probe(struct platf
+ 	default:
+ 		return dev_err_probe(dev, -ENODEV, "unsupported silicon revision %#x\n", id);
+ 	}
+-	sd->status = devm_platform_ioremap_resource(pdev, CS7542_PORTS);
++	sd->status = cs7542_phy_map(pdev, CS7542_PORTS,
++				    (CS7542_PORTS - 1) * PHY_STATUS_STRIDE + sizeof(u32));
+ 	if (IS_ERR(sd->status))
+ 		return PTR_ERR(sd->status);
+ 	for (i = 0; i < CS7542_PORTS; i++) {
+@@ -220,7 +234,7 @@ static int cs7542_phy_probe(struct platf
+ 
+ 		lane->id = i;
+ 		lane->serdes = sd;
+-		lane->base = devm_platform_ioremap_resource(pdev, i);
++		lane->base = cs7542_phy_map(pdev, i, SNOW_REG_SIZE);
+ 		if (IS_ERR(lane->base))
+ 			return PTR_ERR(lane->base);
+ 		lane->phy = devm_phy_create(dev, NULL, &cs7542_phy_ops);

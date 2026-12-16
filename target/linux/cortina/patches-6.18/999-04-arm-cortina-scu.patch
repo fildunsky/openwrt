@@ -1,0 +1,31 @@
+From 5221da6fec677f2827ebac1dad2f9074323e4da2 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 00:31:03 +0300
+Subject: [PATCH] ARM: goldengate: keep CPU1 offline if SCU setup fails
+
+ARM initially marks all possible CPUs present. Restrict the
+present mask to the boot CPU if the coherency unit is missing
+or cannot be mapped, as on other Cortex-A9 platforms.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ arch/arm/mach-goldengate/platsmp.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+--- a/arch/arm/mach-goldengate/platsmp.c
++++ b/arch/arm/mach-goldengate/platsmp.c
+@@ -58,10 +58,12 @@ static void __init cs75xx_smp_prepare_cp
+ 	void __iomem *scu_base;
+ 
+ 	np = of_find_compatible_node(NULL, NULL, "arm,cortex-a9-scu");
+-	scu_base = of_iomap(np, 0);
++	scu_base = np ? of_iomap(np, 0) : NULL;
+ 	of_node_put(np);
+ 	if (!scu_base) {
+-		pr_err("failed to map SCU\n");
++		/* Do not release a secondary core without cache coherency. */
++		pr_err("failed to map SCU, disabling SMP\n");
++		init_cpu_present(cpumask_of(smp_processor_id()));
+ 		return;
+ 	}
+ 

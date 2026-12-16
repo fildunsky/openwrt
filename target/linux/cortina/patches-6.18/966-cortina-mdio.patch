@@ -1,0 +1,257 @@
+From e2aa07add8d6104f1150952327a0c5e4003e549c Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 18:07:45 +0300
+Subject: [PATCH] net: mdio: cortina: use the APB rate and serialize manual
+ frames
+
+Bound the requested MDC frequency, wait for a previous frame after
+timeout and restore the manual mode on resume.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/net/cortina,cs7542-mdio.yaml     |  10 +-
+ drivers/net/mdio/mdio-cs75xx.c                | 132 ++++++++++++++++--
+ 2 files changed, 125 insertions(+), 17 deletions(-)
+
+--- a/Documentation/devicetree/bindings/net/cortina,cs7542-mdio.yaml
++++ b/Documentation/devicetree/bindings/net/cortina,cs7542-mdio.yaml
+@@ -11,7 +11,7 @@ maintainers:
+ 
+ description:
+   Clause 22 MDIO controller with a programmable 16-bit MDC prescaler.
+-  Firmware configures the prescaler before the operating system starts.
++  The MDIO register interface does not provide a preamble suppression setting.
+ 
+ allOf:
+   - $ref: mdio.yaml#
+@@ -27,7 +27,13 @@ properties:
+     maxItems: 1
+     description: APB input clock
+ 
+-  clock-frequency: false
++  clock-frequency:
++    minimum: 1
++    description:
++      Desired nonzero MDIO bus clock frequency in Hz. The lowest achievable
++      frequency depends on the APB clock and the 16-bit MDC divider. If
++      omitted, a nonzero divider configured by firmware is retained. If the
++      divider is zero, the default is the fastest rate at or below 2.5 MHz.
+ 
+   suppress-preamble: false
+ 
+--- a/drivers/net/mdio/mdio-cs75xx.c
++++ b/drivers/net/mdio/mdio-cs75xx.c
+@@ -2,16 +2,21 @@
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_mdio.h>
+ #include <linux/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/property.h>
+ 
+ #define PER_MDIO_CFG			0x00
+ #define   MDIO_CFG_MANUAL		BIT(0)
++#define   MDIO_CFG_DIVIDER		GENMASK(31, 16)
+ #define PER_MDIO_ADDR			0x04
+ #define   MDIO_ADDR_PHY			GENMASK(4, 0)
+ #define   MDIO_ADDR_REG			GENMASK(12, 8)
+@@ -24,11 +29,24 @@
+ 
+ #define CS75XX_MDIO_POLL_US		20
+ #define CS75XX_MDIO_TIMEOUT_US		10000
++#define CS75XX_MDIO_DEFAULT_HZ		2500000
++#define CS75XX_MDIO_FRAME_CYCLES		80
+ 
+ struct cs75xx_mdio {
+ 	void __iomem *base;
++	unsigned long apb_rate;
++	unsigned int timeout_us;
++	u16 divider;
++	bool suspended;
+ };
+ 
++static u64 cs75xx_mdio_frame_us(struct cs75xx_mdio *priv, u32 divider)
++{
++	/* Allow for frame overhead in addition to the 64 Clause 22 bits. */
++	return DIV64_U64_ROUND_UP(2ULL * divider * CS75XX_MDIO_FRAME_CYCLES *
++				  USEC_PER_SEC, priv->apb_rate);
++}
++
+ /* START remains set while a manual frame is on the wire, including
+  * after a software timeout. Do not clear DONE or replace the address
+  * until the previous command has finished.
+@@ -39,7 +57,30 @@ static int cs75xx_mdio_wait_idle(struct
+ 
+ 	return readl_poll_timeout(priv->base + PER_MDIO_CTRL, val,
+ 				  !(val & MDIO_CTRL_START), CS75XX_MDIO_POLL_US,
+-				  CS75XX_MDIO_TIMEOUT_US);
++				  priv->timeout_us);
++}
++
++static int cs75xx_mdio_configure(struct cs75xx_mdio *priv)
++{
++	u32 cfg = readl(priv->base + PER_MDIO_CFG);
++	u32 previous = FIELD_GET(MDIO_CFG_DIVIDER, cfg);
++	int ret;
++
++	/* Switching from active automatic polling can stall the engine. */
++	if (!(cfg & MDIO_CFG_MANUAL))
++		return -EOPNOTSUPP;
++
++	/* Allow one firmware frame at its original MDC rate. */
++	fsleep(cs75xx_mdio_frame_us(priv, previous ?: U16_MAX + 1U));
++	ret = cs75xx_mdio_wait_idle(priv);
++	if (ret)
++		return ret;
++
++	cfg &= ~MDIO_CFG_DIVIDER;
++	cfg |= FIELD_PREP(MDIO_CFG_DIVIDER, priv->divider);
++	writel(cfg, priv->base + PER_MDIO_CFG);
++	writel(MDIO_CTRL_DONE, priv->base + PER_MDIO_CTRL);
++	return 0;
+ }
+ 
+ static int cs75xx_mdio_wait(struct cs75xx_mdio *priv)
+@@ -48,7 +89,7 @@ static int cs75xx_mdio_wait(struct cs75x
+ 
+ 	return readl_poll_timeout(priv->base + PER_MDIO_CTRL, val,
+ 				  val & MDIO_CTRL_DONE, CS75XX_MDIO_POLL_US,
+-				  CS75XX_MDIO_TIMEOUT_US);
++				  priv->timeout_us);
+ }
+ 
+ static int cs75xx_mdio_xfer(struct mii_bus *bus, u32 addr, u16 data)
+@@ -56,6 +97,22 @@ static int cs75xx_mdio_xfer(struct mii_b
+ 	struct cs75xx_mdio *priv = bus->priv;
+ 	int ret;
+ 
++	/* A MAC managing PHY power may keep polling across system sleep.
++	 * The APB clock stays enabled. Check for lost context before
++	 * issuing a command while the resume callback is still pending.
++	 */
++	if (priv->suspended) {
++		u32 cfg = readl(priv->base + PER_MDIO_CFG);
++
++		if (!(cfg & MDIO_CFG_MANUAL))
++			return -EOPNOTSUPP;
++		if (FIELD_GET(MDIO_CFG_DIVIDER, cfg) != priv->divider) {
++			ret = cs75xx_mdio_configure(priv);
++			if (ret)
++				return ret;
++		}
++	}
++
+ 	ret = cs75xx_mdio_wait_idle(priv);
+ 	if (ret)
+ 		return ret;
+@@ -96,7 +153,8 @@ static int cs75xx_mdio_probe(struct plat
+ 	struct cs75xx_mdio *priv;
+ 	struct mii_bus *bus;
+ 	struct clk *clk;
+-	u32 cfg;
++	u64 divider;
++	u32 freq;
+ 	int ret;
+ 
+ 	bus = devm_mdiobus_alloc_size(dev, sizeof(*priv));
+@@ -113,19 +171,31 @@ static int cs75xx_mdio_probe(struct plat
+ 		return dev_err_probe(dev, PTR_ERR(clk),
+ 				     "failed to enable APB clock\n");
+ 
+-	/*
+-	 * Select software-initiated accesses instead of automatic PHY polling.
+-	 * Read-modify-write preserves the firmware MDC prescaler in bits 31:16.
+-	 */
+-	cfg = readl(priv->base + PER_MDIO_CFG);
+-	if (cfg & MDIO_CFG_MANUAL) {
+-		ret = cs75xx_mdio_wait_idle(priv);
+-		if (ret)
+-			return dev_err_probe(dev, ret, "MDIO busy at probe\n");
++	priv->apb_rate = clk_get_rate(clk);
++	if (!priv->apb_rate ||
++	    cs75xx_mdio_frame_us(priv, U16_MAX + 1U) > UINT_MAX / 2)
++		return dev_err_probe(dev, -EINVAL, "invalid APB clock rate\n");
++
++	divider = FIELD_GET(MDIO_CFG_DIVIDER, readl(priv->base + PER_MDIO_CFG));
++	if (device_property_present(dev, "clock-frequency")) {
++		ret = device_property_read_u32(dev, "clock-frequency", &freq);
++		if (ret || !freq)
++			return dev_err_probe(dev, -EINVAL, "invalid MDC clock rate\n");
++		divider = DIV64_U64_ROUND_UP(priv->apb_rate, 2ULL * freq);
++	} else if (!divider) {
++		divider = DIV64_U64_ROUND_UP(priv->apb_rate,
++					     2 * CS75XX_MDIO_DEFAULT_HZ);
+ 	}
+-	cfg |= MDIO_CFG_MANUAL;
+-	writel(cfg, priv->base + PER_MDIO_CFG);
+-	writel(MDIO_CTRL_DONE, priv->base + PER_MDIO_CTRL);
++	if (divider > U16_MAX)
++		return dev_err_probe(dev, -ERANGE, "MDC clock rate too low\n");
++
++	priv->divider = divider;
++	priv->timeout_us = max_t(u64, CS75XX_MDIO_TIMEOUT_US,
++				 2 * cs75xx_mdio_frame_us(priv, divider));
++	ret = cs75xx_mdio_configure(priv);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to configure manual MDIO mode\n");
++	platform_set_drvdata(pdev, bus);
+ 
+ 	bus->name = "cs75xx-mdio";
+ 	bus->read = cs75xx_mdio_read;
+@@ -136,6 +206,36 @@ static int cs75xx_mdio_probe(struct plat
+ 	return devm_of_mdiobus_register(dev, bus, dev->of_node);
+ }
+ 
++static int cs75xx_mdio_suspend(struct device *dev)
++{
++	struct mii_bus *bus = dev_get_drvdata(dev);
++	struct cs75xx_mdio *priv = bus->priv;
++
++	guard(mutex)(&bus->mdio_lock);
++	priv->suspended = true;
++	return 0;
++}
++
++static int cs75xx_mdio_resume(struct device *dev)
++{
++	struct mii_bus *bus = dev_get_drvdata(dev);
++	struct cs75xx_mdio *priv = bus->priv;
++	int ret;
++
++	guard(mutex)(&bus->mdio_lock);
++	ret = cs75xx_mdio_configure(priv);
++	if (ret) {
++		dev_err(dev, "failed to restore manual MDIO mode: %d\n", ret);
++		return ret;
++	}
++
++	priv->suspended = false;
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(cs75xx_mdio_pm_ops, cs75xx_mdio_suspend,
++				cs75xx_mdio_resume);
++
+ static const struct of_device_id cs75xx_mdio_of_match[] = {
+ 	{ .compatible = "cortina,cs7542-mdio" },
+ 	{ }
+@@ -147,9 +247,11 @@ static struct platform_driver cs75xx_mdi
+ 	.driver = {
+ 		.name = "cs75xx-mdio",
+ 		.of_match_table = cs75xx_mdio_of_match,
++		.pm = pm_sleep_ptr(&cs75xx_mdio_pm_ops),
+ 	},
+ };
+ module_platform_driver(cs75xx_mdio_driver);
+ 
++MODULE_AUTHOR("Fil Dunsky <filipp.dunsky@gmail.com>");
+ MODULE_DESCRIPTION("Cortina CS75xx MDIO bus driver");
+ MODULE_LICENSE("GPL");

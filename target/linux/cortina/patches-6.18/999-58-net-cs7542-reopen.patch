@@ -1,0 +1,84 @@
+From 1437654b4bc3f1ea84c4e9e6026a86e53b478bfc Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 16:42:56 +0300
+Subject: [PATCH] net: cortina: recycle stale frames on port reopen
+
+Snapshot the RX producer before activating the link. Claim
+and recycle the old descriptors in NAPI without delivering
+them to the new instance of the link.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -270,6 +270,7 @@ struct cs_ne_port {
+ 	u32 rd;
+ 	u16 rx_first;
+ 	u16 rx_end;
++	u16 discard_units;
+ 	u16 rx_batch_end;
+ 	u8 rx_owned_polls;
+ 	bool rx_fault;
+@@ -1182,6 +1183,9 @@ static bool cs_ne_rx_packet(struct cs_ne
+ 		goto recycle;
+ 	}
+ 
++	if (port->discard_units)
++		goto drop;
++
+ 	head_len = total;
+ 	if (total + NET_SKB_PAD + NET_IP_ALIGN > SKB_WITH_OVERHEAD(PAGE_SIZE))
+ 		head_len = CS_NE_RX_LINEAR_HEAD;
+@@ -1285,7 +1289,7 @@ static int cs_ne_rx_poll(struct napi_str
+ 	bool settled = false;
+ 	bool fault;
+ 	struct cs_ne *ne = port->ne;
+-	u32 wr, rd, next = 0, w1, units, seq;
++	u32 wr, rd, next = 0, w1, units, distance, seq;
+ 	void __iomem *desc;
+ 	LIST_HEAD(recycled);
+ 	int done = 0;
+@@ -1331,7 +1335,9 @@ static int cs_ne_rx_poll(struct napi_str
+ 			fault = true;
+ 			break;
+ 		}
+-		if (cs_ne_rx_distance(port, rd, next) > cs_ne_rx_distance(port, rd, wr)) {
++		distance = cs_ne_rx_distance(port, rd, next);
++		if (distance > cs_ne_rx_distance(port, rd, wr) ||
++		    (port->discard_units && distance > port->discard_units)) {
+ 			fault = true;
+ 			break;
+ 		}
+@@ -1340,6 +1346,8 @@ static int cs_ne_rx_poll(struct napi_str
+ 			fault = true;
+ 			break;
+ 		}
++		if (port->discard_units)
++			port->discard_units -= distance;
+ 		rd = next;
+ 		done++;
+ 
+@@ -1676,6 +1684,7 @@ static int cs_ne_open(struct net_device
+ 	struct cs_ne_port *port = netdev_priv(ndev);
+ 	struct cs_ne *ne = port->ne;
+ 	unsigned long flags;
++	u32 wr;
+ 	int ret;
+ 
+ 	/* RTNL also protects the final probe activation. */
+@@ -1688,8 +1697,11 @@ static int cs_ne_open(struct net_device
+ 		return -EIO;
+ 
+ 	port->rd = ni_rd(ne, NI_CPUXRAM_CPU_CFG_RX(port->id)) & NI_XRAM_PTR_MASK;
+-	if (!cs_ne_rx_in_ring(port, port->rd))
++	wr = cs_ne_rx_wr(port);
++	if (!cs_ne_rx_in_ring(port, port->rd) || !cs_ne_rx_in_ring(port, wr))
+ 		return -EIO;
++	/* Recycle packets left from the previous open through normal NAPI. */
++	port->discard_units = cs_ne_rx_distance(port, port->rd, wr);
+ 
+ 	ret = phylink_of_phy_connect(port->phylink, port->np, 0);
+ 	if (ret) {

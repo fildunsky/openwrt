@@ -1,0 +1,51 @@
+From fef8928bbc96e68b1ab6ee46ffe37da7dd74b553 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 19:14:49 +0300
+Subject: [PATCH] mtd: rawnand: require explicit monolithic page I/O without
+ ECC
+
+A raw callback alone does not imply support for combined data and
+OOB operations in every configuration. Use the standard monolithic
+helpers only on an explicit request for normal page transfers.
+Avoid copying a page onto itself after a direct read.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/nand_base.c | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+--- a/drivers/mtd/nand/raw/nand_base.c
++++ b/drivers/mtd/nand/raw/nand_base.c
+@@ -2862,7 +2862,7 @@ int nand_monolithic_read_page_raw(struct
+ 	if (ret)
+ 		return ret;
+ 
+-	if (buf != chip->data_buf)
++	if (buf != read_buf)
+ 		memcpy(buf, read_buf, mtd->writesize);
+ 
+ 	return 0;
+@@ -6303,15 +6303,15 @@ static int nand_scan_tail(struct nand_ch
+ 	case NAND_ECC_ENGINE_TYPE_NONE:
+ 		pr_warn("NAND_ECC_ENGINE_TYPE_NONE selected by board driver. This is not recommended!\n");
+ 		/*
+-		 * Preserve single-transaction I/O. Other raw callbacks can
+-		 * depend on an ECC layout or require large-page commands.
++		 * A raw callback alone says nothing about normal page I/O.
++		 * Only use monolithic transfers when explicitly requested.
+ 		 */
+-		if (ecc->read_page_raw != nand_monolithic_read_page_raw)
+-			ecc->read_page_raw = nand_read_page_raw;
+-		if (ecc->write_page_raw != nand_monolithic_write_page_raw)
+-			ecc->write_page_raw = nand_write_page_raw;
+-		ecc->read_page = ecc->read_page_raw;
+-		ecc->write_page = ecc->write_page_raw;
++		if (ecc->read_page != nand_monolithic_read_page_raw)
++			ecc->read_page = nand_read_page_raw;
++		if (ecc->write_page != nand_monolithic_write_page_raw)
++			ecc->write_page = nand_write_page_raw;
++		ecc->read_page_raw = ecc->read_page;
++		ecc->write_page_raw = ecc->write_page;
+ 		ecc->read_oob = nand_read_oob_std;
+ 		ecc->write_oob = nand_write_oob_std;
+ 		ecc->size = mtd->writesize;

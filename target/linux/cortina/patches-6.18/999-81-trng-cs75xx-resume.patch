@@ -1,0 +1,105 @@
+From 69e2bc0697da5205851ad5b4d7fd2193205f5116 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 02:44:28 +0300
+Subject: [PATCH] hwrng: cs75xx: retry failed reseeds on blocking reads
+
+The hwrng core keeps the generator selected across resume errors.
+Retry on a blocking read and wait for any outstanding operation
+before sending another command. Block new reads at shutdown and
+wait for the last operation there too.
+
+Check the register window before mapping the TRNG.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/char/hw_random/cs75xx-trng.c | 34 +++++++++++++++++++++++++---
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+--- a/drivers/char/hw_random/cs75xx-trng.c
++++ b/drivers/char/hw_random/cs75xx-trng.c
+@@ -50,6 +50,7 @@ struct cs75xx_trng {
+ 	/* Serialize system sleep with hwrng reads and source changes. */
+ 	struct mutex lock;
+ 	bool active;
++	bool needs_reseed;
+ 	bool suspended;
+ 	bool pending;
+ };
+@@ -103,6 +104,7 @@ static int cs75xx_trng_init(struct hwrng
+ 
+ 	ret = cs75xx_trng_reseed(t);
+ 	t->active = !ret;
++	t->needs_reseed = false;
+ 	return ret;
+ }
+ 
+@@ -138,6 +140,17 @@ static int cs75xx_trng_read(struct hwrng
+ 	if (!t->active)
+ 		return -EIO;
+ 
++	/* The hwrng core keeps the source selected after a resume error. */
++	if (t->needs_reseed) {
++		if (!wait)
++			return 0;
++
++		ret = cs75xx_trng_reseed(t);
++		if (ret)
++			return ret;
++		t->needs_reseed = false;
++	}
++
+ 	while (done < max) {
+ 		size_t n = min(max - done, sizeof(data));
+ 
+@@ -196,11 +209,19 @@ static int cs75xx_trng_resume(struct dev
+ 		return 0;
+ 
+ 	ret = cs75xx_trng_reseed(t);
+-	if (ret)
+-		t->active = false;
++	t->needs_reseed = ret != 0;
+ 	return ret;
+ }
+ 
++static void cs75xx_trng_shutdown(struct platform_device *pdev)
++{
++	struct cs75xx_trng *t = platform_get_drvdata(pdev);
++
++	guard(mutex)(&t->lock);
++	t->suspended = true;
++	cs75xx_trng_drain(t);
++}
++
+ static DEFINE_SIMPLE_DEV_PM_OPS(cs75xx_trng_pm_ops, cs75xx_trng_suspend, cs75xx_trng_resume);
+ 
+ /* A0 ring reseeding is affected by vendor erratum 28891. Do not replace
+@@ -225,6 +246,7 @@ static int cs75xx_trng_check_revision(st
+ static int cs75xx_trng_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	struct resource *res;
+ 	struct cs75xx_trng *t;
+ 	int ret;
+ 
+@@ -232,7 +254,12 @@ static int cs75xx_trng_probe(struct plat
+ 	if (!t)
+ 		return -ENOMEM;
+ 
+-	t->base = devm_platform_ioremap_resource(pdev, 0);
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || !IS_ALIGNED(res->start, sizeof(u32)) ||
++	    resource_size(res) < TRNG_DATA + TRNG_WORDS * sizeof(u32))
++		return dev_err_probe(dev, -EINVAL, "invalid register window\n");
++
++	t->base = devm_ioremap_resource(dev, res);
+ 	if (IS_ERR(t->base))
+ 		return PTR_ERR(t->base);
+ 
+@@ -274,6 +301,7 @@ MODULE_DEVICE_TABLE(of, cs75xx_trng_of_m
+ 
+ static struct platform_driver cs75xx_trng_driver = {
+ 	.probe = cs75xx_trng_probe,
++	.shutdown = cs75xx_trng_shutdown,
+ 	.driver = {
+ 		.name = "cs75xx-trng",
+ 		.of_match_table = cs75xx_trng_of_match,

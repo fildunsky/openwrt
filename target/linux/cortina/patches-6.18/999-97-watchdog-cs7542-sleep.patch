@@ -1,0 +1,337 @@
+From d517a45c625f6d31ef462c688d90c59e686042b9 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 10:59:34 +0300
+Subject: [PATCH] watchdog: arm_twd: protect CPU0 and the complete sleep
+ interval
+
+Use the static CS7542 device with its fixed peripheral clock. Check
+the active CPU state under the hotplug lock, permit kexec shutdown,
+and stop a firmware watchdog on failed takeover. Cover hibernation
+and suspend preparation until the post-sleep notification.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/watchdog/arm_twd_wdt.c | 179 +++++++++++++++++++++++----------
+ 1 file changed, 126 insertions(+), 53 deletions(-)
+
+--- a/drivers/watchdog/arm_twd_wdt.c
++++ b/drivers/watchdog/arm_twd_wdt.c
+@@ -1,7 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Watchdog driver for the ARM Cortex-A9/A5 and ARM11 MPCore private
+- * (TWD) watchdog
++ * ARM Cortex-A9 private watchdog on the Cortina CS7542
+  *
+  * Every CPU has its own watchdog, banked at the same address, and any of
+  * them can reset the system. Keep CPU0 online while its watchdog is
+@@ -17,14 +16,16 @@
+ #include <linux/cpuhotplug.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/kexec.h>
+ #include <linux/minmax.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+-#include <linux/pm.h>
+ #include <linux/smp.h>
+ #include <linux/stringify.h>
++#include <linux/suspend.h>
+ #include <linux/watchdog.h>
+ 
+ #define TWD_WDT_LOAD		0x00
+@@ -63,12 +64,14 @@ struct twd_wdt {
+ 	void __iomem *base;
+ 	struct clk *clk;
+ 	struct notifier_block pm_nb;
++	struct notifier_block sleep_nb;
+ 	/* Serialize system sleep with watchdog operations. */
+ 	struct mutex lock;
+ 	unsigned long rate;
+ 	int hp_state;
+ 	bool armed;
+ 	bool suspended;
++	bool rearm;
+ 	bool boot_enabled;
+ 	bool registered;
+ };
+@@ -141,7 +144,24 @@ static void twd_wdt_cpu_ack_reset(void *
+ 
+ static int twd_wdt_offline(unsigned int cpu)
+ {
+-	return cpu == TWD_WDT_CPU ? -EBUSY : 0;
++	/* ARM kexec must be able to shut down every secondary CPU. */
++	if (cpu == TWD_WDT_CPU && !kexec_is_in_progress())
++		return -EBUSY;
++
++	return 0;
++}
++
++static int twd_wdt_keep_cpu_online(void)
++{
++	guard(cpus_read_lock)();
++
++	/* A partially online CPU may not have reached our hotplug state. */
++	if (!cpu_active(TWD_WDT_CPU))
++		return -ENXIO;
++
++	return cpuhp_setup_state_nocalls_cpuslocked(CPUHP_AP_ONLINE_DYN,
++						  "watchdog/arm_twd:online",
++						  NULL, twd_wdt_offline);
+ }
+ 
+ static void twd_wdt_release(struct twd_wdt *wdt)
+@@ -150,6 +170,17 @@ static void twd_wdt_release(struct twd_w
+ 	cpuhp_remove_state_nocalls(wdt->hp_state);
+ }
+ 
++static int twd_wdt_rearm(struct twd_wdt *wdt)
++{
++	int ret;
++
++	ret = twd_wdt_call(wdt, twd_wdt_cpu_start);
++	if (!ret)
++		wdt->rearm = false;
++
++	return ret;
++}
++
+ static int twd_wdt_start(struct watchdog_device *wdd)
+ {
+ 	struct twd_wdt *wdt = watchdog_get_drvdata(wdd);
+@@ -159,11 +190,12 @@ static int twd_wdt_start(struct watchdog
+ 
+ 	if (wdt->suspended)
+ 		return -EBUSY;
++	if (wdt->rearm)
++		return twd_wdt_rearm(wdt);
+ 	if (wdt->armed)
+ 		return twd_wdt_call(wdt, twd_wdt_cpu_ping);
+ 
+-	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "watchdog/arm_twd:online",
+-					NULL, twd_wdt_offline);
++	ret = twd_wdt_keep_cpu_online();
+ 	if (ret < 0)
+ 		return ret;
+ 	wdt->hp_state = ret;
+@@ -193,8 +225,8 @@ static int twd_wdt_stop(struct watchdog_
+ 
+ 	guard(mutex)(&wdt->lock);
+ 
+-	if (wdt->suspended) {
+-		wdt->suspended = false;
++	if (wdt->rearm) {
++		wdt->rearm = false;
+ 		twd_wdt_release(wdt);
+ 		return 0;
+ 	}
+@@ -213,6 +245,9 @@ static int twd_wdt_ping(struct watchdog_
+ 
+ 	guard(mutex)(&wdt->lock);
+ 
++	/* The core can still send a final ping on entry to sleep. */
++	if (wdt->rearm)
++		return wdt->suspended ? 0 : twd_wdt_rearm(wdt);
+ 	if (!wdt->armed)
+ 		return -EIO;
+ 
+@@ -267,10 +302,17 @@ static void twd_wdt_disable(void *data)
+ {
+ 	struct twd_wdt *wdt = data;
+ 
+-	/* Registration failure still needs to unwind bootloader takeover. */
++	if (wdt->boot_enabled) {
++		if (twd_wdt_call(wdt, twd_wdt_cpu_stop))
++			dev_crit(wdt->wdd.parent, "could not stop firmware watchdog\n");
++		return;
++	}
++
+ 	if (wdt->registered && test_bit(WDOG_NO_WAY_OUT, &wdt->wdd.status)) {
+-		if (wdt->armed || wdt->suspended)
++		if (wdt->armed || wdt->rearm) {
++			dev_crit(wdt->wdd.parent, "removing an active nowayout watchdog\n");
+ 			twd_wdt_release(wdt);
++		}
+ 		return;
+ 	}
+ 
+@@ -287,12 +329,73 @@ static void twd_wdt_remove_pm_notifier(v
+ 	cpu_pm_unregister_notifier(&wdt->pm_nb);
+ }
+ 
++static int twd_wdt_suspend(struct twd_wdt *wdt)
++{
++	int ret;
++
++	guard(mutex)(&wdt->lock);
++
++	if (wdt->armed) {
++		ret = twd_wdt_call(wdt, twd_wdt_cpu_stop);
++		if (ret)
++			return ret;
++		wdt->rearm = true;
++	}
++	wdt->suspended = true;
++
++	return 0;
++}
++
++static int twd_wdt_resume(struct twd_wdt *wdt)
++{
++	guard(mutex)(&wdt->lock);
++
++	wdt->suspended = false;
++	return wdt->rearm ? twd_wdt_rearm(wdt) : 0;
++}
++
++static int twd_wdt_sleep_notify(struct notifier_block *nb,
++				unsigned long action, void *data)
++{
++	struct twd_wdt *wdt = container_of(nb, struct twd_wdt, sleep_nb);
++
++	switch (action) {
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++	case PM_SUSPEND_PREPARE:
++		return notifier_from_errno(twd_wdt_suspend(wdt));
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++	case PM_POST_SUSPEND:
++		if (twd_wdt_resume(wdt))
++			dev_crit(wdt->wdd.parent, "failed to restart CPU0 watchdog\n");
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static void twd_wdt_remove_sleep_notifier(void *data)
++{
++	struct twd_wdt *wdt = data;
++
++	unregister_pm_notifier(&wdt->sleep_nb);
++}
++
+ static int twd_wdt_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct twd_wdt *wdt;
+ 	int ret;
+ 
++	/*
++	 * Other integrations can share a CPU clock or lose the private
++	 * bank in idle. Only claim the static, fixed-rate CS7542 device.
++	 */
++	if (!of_machine_is_compatible("cortina,cs7542") || !dev->of_node ||
++	    of_node_check_flag(dev->of_node, OF_DYNAMIC))
++		return -ENODEV;
++
+ 	wdt = devm_kzalloc(dev, sizeof(*wdt), GFP_KERNEL);
+ 	if (!wdt)
+ 		return -ENOMEM;
+@@ -309,8 +412,6 @@ static int twd_wdt_probe(struct platform
+ 	if (IS_ERR(wdt->clk))
+ 		return dev_err_probe(dev, PTR_ERR(wdt->clk), "failed to get input clock\n");
+ 
+-	platform_set_drvdata(pdev, wdt);
+-
+ 	wdt->wdd.info = &twd_wdt_info;
+ 	wdt->wdd.ops = &twd_wdt_ops;
+ 	wdt->wdd.parent = dev;
+@@ -329,6 +430,10 @@ static int twd_wdt_probe(struct platform
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "cannot access CPU0 watchdog\n");
+ 
++	ret = devm_add_action_or_reset(dev, twd_wdt_disable, wdt);
++	if (ret)
++		return ret;
++
+ 	wdt->pm_nb.notifier_call = twd_wdt_cpu_pm_notify;
+ 	ret = cpu_pm_register_notifier(&wdt->pm_nb);
+ 	if (ret)
+@@ -338,7 +443,14 @@ static int twd_wdt_probe(struct platform
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_add_action_or_reset(dev, twd_wdt_disable, wdt);
++	/* Cover the entire interval when the watchdog core stops pinging. */
++	wdt->sleep_nb.notifier_call = twd_wdt_sleep_notify;
++	wdt->sleep_nb.priority = 1;
++	ret = register_pm_notifier(&wdt->sleep_nb);
++	if (ret)
++		return ret;
++
++	ret = devm_add_action_or_reset(dev, twd_wdt_remove_sleep_notifier, wdt);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -346,6 +458,7 @@ static int twd_wdt_probe(struct platform
+ 		ret = twd_wdt_start(&wdt->wdd);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret, "watchdog takeover failed\n");
++		wdt->boot_enabled = false;
+ 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
+ 	}
+ 
+@@ -364,50 +477,11 @@ static int twd_wdt_probe(struct platform
+ }
+ 
+ static const struct of_device_id twd_wdt_of_match[] = {
+-	{ .compatible = "arm,arm11mp-twd-wdt" },
+-	{ .compatible = "arm,cortex-a5-twd-wdt" },
+ 	{ .compatible = "arm,cortex-a9-twd-wdt" },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, twd_wdt_of_match);
+ 
+-static int twd_wdt_suspend(struct device *dev)
+-{
+-	struct twd_wdt *wdt = dev_get_drvdata(dev);
+-	int ret;
+-
+-	guard(mutex)(&wdt->lock);
+-
+-	if (!wdt->armed)
+-		return 0;
+-
+-	ret = twd_wdt_call(wdt, twd_wdt_cpu_stop);
+-	if (!ret)
+-		wdt->suspended = true;
+-
+-	return ret;
+-}
+-
+-static int twd_wdt_resume(struct device *dev)
+-{
+-	struct twd_wdt *wdt = dev_get_drvdata(dev);
+-	int ret;
+-
+-	guard(mutex)(&wdt->lock);
+-
+-	if (!wdt->suspended)
+-		return 0;
+-
+-	/* Allow a full heartbeat until the core resumes its ping worker. */
+-	ret = twd_wdt_call(wdt, twd_wdt_cpu_start);
+-	if (!ret)
+-		wdt->suspended = false;
+-
+-	return ret;
+-}
+-
+-static DEFINE_SIMPLE_DEV_PM_OPS(twd_wdt_pm_ops, twd_wdt_suspend, twd_wdt_resume);
+-
+ static struct platform_driver twd_wdt_driver = {
+ 	.probe = twd_wdt_probe,
+ 	.driver = {
+@@ -418,7 +492,6 @@ static struct platform_driver twd_wdt_dr
+ 		 */
+ 		.suppress_bind_attrs = true,
+ 		.of_match_table = twd_wdt_of_match,
+-		.pm = pm_sleep_ptr(&twd_wdt_pm_ops),
+ 	},
+ };
+ module_platform_driver(twd_wdt_driver);

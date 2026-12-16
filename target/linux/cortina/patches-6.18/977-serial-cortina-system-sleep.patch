@@ -1,0 +1,56 @@
+From f473e040bfd50ba82b96153be2c1acdb1e85ca4f Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 22:20:51 +0300
+Subject: [PATCH] serial: cortina: use serial core for system sleep
+
+An open port can lose its UART configuration during hibernation.
+Let serial core handle console and wakeup exceptions, shut down
+active ports and restore the line settings on resume.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -18,6 +18,7 @@
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/serial.h>
+ #include <linux/serial_core.h>
+ #include <linux/tty.h>
+@@ -621,6 +622,23 @@ static void cortina_uart_remove(struct p
+ 	cortina_uart_ports[up->port.line] = NULL;
+ }
+ 
++static int cortina_uart_suspend(struct device *dev)
++{
++	struct cortina_uart_port *up = dev_get_drvdata(dev);
++
++	return uart_suspend_port(&cortina_uart_driver, &up->port);
++}
++
++static int cortina_uart_resume(struct device *dev)
++{
++	struct cortina_uart_port *up = dev_get_drvdata(dev);
++
++	return uart_resume_port(&cortina_uart_driver, &up->port);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(cortina_uart_pm_ops, cortina_uart_suspend,
++				cortina_uart_resume);
++
+ static const struct of_device_id cortina_uart_of_match[] = {
+ 	{ .compatible = "cortina,cs7542-uart" },
+ 	{ }
+@@ -633,6 +651,7 @@ static struct platform_driver cortina_ua
+ 	.driver	= {
+ 		.name		= "cortina-uart",
+ 		.of_match_table	= cortina_uart_of_match,
++		.pm		= pm_sleep_ptr(&cortina_uart_pm_ops),
+ 	},
+ };
+ 

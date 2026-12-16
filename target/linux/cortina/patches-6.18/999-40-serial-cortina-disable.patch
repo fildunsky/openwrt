@@ -1,0 +1,45 @@
+From c2493f25f0e5933ea8f0efbd5162e23a87e6f3fc Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 11:23:46 +0300
+Subject: [PATCH] serial: cortina: disable unused hardware on close and removal
+
+Leave a console transmitter and possible polling users alone on
+close. Disable the hardware once the port is removed.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -279,11 +279,15 @@ static void cortina_uart_shutdown(struct
+ 		up->tty_suspended = port->suspended;
+ 		if (!port->suspended)
+ 			port->x_char = 0;
+-		/* Polling can still receive characters after the last TTY close. */
+-		if (!IS_ENABLED(CONFIG_CONSOLE_POLL))
+-			writel(readl(port->membase + CORTINA_UART_CFG) &
+-			       ~CORTINA_UART_CFG_RX_EN,
+-			       port->membase + CORTINA_UART_CFG);
++		/* Polling can be requested while a TTY is already open. */
++		if (!IS_ENABLED(CONFIG_CONSOLE_POLL)) {
++			u32 cfg = readl(port->membase + CORTINA_UART_CFG);
++
++			cfg &= ~CORTINA_UART_CFG_RX_EN;
++			if (!uart_console(port))
++				cfg &= ~(CORTINA_UART_CFG_EN | CORTINA_UART_CFG_TX_EN);
++			writel(cfg, port->membase + CORTINA_UART_CFG);
++		}
+ 	}
+ 
+ 	free_irq(port->irq, port);
+@@ -655,6 +659,8 @@ static void cortina_uart_remove(struct p
+ 	guard(mutex)(&cortina_uart_ports_lock);
+ 	uart_remove_one_port(&cortina_uart_driver, &up->port);
+ 	cortina_uart_ports[up->port.line] = NULL;
++	writel(0, up->port.membase + CORTINA_UART_IE);
++	writel(0, up->port.membase + CORTINA_UART_CFG);
+ }
+ 
+ static int cortina_uart_suspend(struct device *dev)

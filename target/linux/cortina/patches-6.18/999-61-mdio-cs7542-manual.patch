@@ -1,0 +1,39 @@
+From 128b803ed93ed412222af5424be8bb372e5caaaf Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 17:00:20 +0300
+Subject: [PATCH] dt-bindings: net: mdio: document the manual mode handoff
+
+Switching from automatic polling to manual operation can stall
+the controller. Describe the required firmware state.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../devicetree/bindings/net/cortina,cs7542-mdio.yaml   | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+--- a/Documentation/devicetree/bindings/net/cortina,cs7542-mdio.yaml
++++ b/Documentation/devicetree/bindings/net/cortina,cs7542-mdio.yaml
+@@ -12,6 +12,8 @@ maintainers:
+ description:
+   Clause 22 MDIO controller with a programmable 16-bit MDC prescaler.
+   The MDIO register interface does not provide a preamble suppression setting.
++  Firmware must leave the controller in manual mode. Switching from active
++  automatic polling to manual operation can stall the controller.
+ 
+ allOf:
+   - $ref: mdio.yaml#
+@@ -30,10 +32,10 @@ properties:
+   clock-frequency:
+     minimum: 1
+     description:
+-      Desired nonzero MDIO bus clock frequency in Hz. The lowest achievable
+-      frequency depends on the APB clock and the 16-bit MDC divider. If
+-      omitted, a nonzero divider configured by firmware is retained. If the
+-      divider is zero, the default is the fastest rate at or below 2.5 MHz.
++      The lowest achievable frequency depends on the APB clock and the
++      16-bit MDC divider. If omitted, a nonzero divider configured by
++      firmware is retained. If the divider is zero, the default is
++      the fastest rate at or below 2.5 MHz.
+ 
+   suppress-preamble: false
+ 

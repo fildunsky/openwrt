@@ -1,0 +1,40 @@
+From 0657c6c732a3288cdf70b0cfe2c212643c8f99be Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 05:35:23 +0300
+Subject: [PATCH] net: cortina: support static multicast entries and report TX
+ timestamps
+
+The network interface already accepts all multicast packets.
+Acknowledge changes to the address list so the core can manage
+static entries. Advertise the existing software timestamps.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -1898,13 +1898,22 @@ static void cs_ne_get_pauseparam(struct
+ }
+ 
+ static const struct ethtool_ops cs_ne_ethtool_ops = {
++	.get_ts_info = ethtool_op_get_ts_info,
+ 	.get_pauseparam = cs_ne_get_pauseparam,
+ 	.get_link = ethtool_op_get_link,
+ 	.get_link_ksettings = cs_ne_get_link_ksettings,
+ 	.set_link_ksettings = cs_ne_set_link_ksettings,
+ };
+ 
++static void cs_ne_set_rx_mode(struct net_device *ndev,
++			      struct netdev_hw_addr_list *uc,
++			      struct netdev_hw_addr_list *mc)
++{
++	/* NI_MC_ACCEPT_ALL already passes every multicast address. */
++}
++
+ static const struct net_device_ops cs_ne_netdev_ops = {
++	.ndo_set_rx_mode_async = cs_ne_set_rx_mode,
+ 	.ndo_open = cs_ne_open,
+ 	.ndo_stop = cs_ne_stop,
+ 	.ndo_start_xmit = cs_ne_start_xmit,

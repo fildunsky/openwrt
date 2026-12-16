@@ -1,0 +1,29 @@
+From a3a37b0396323798e5b63efb738aa3520b96b4ce Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 00:17:03 +0300
+Subject: [PATCH] watchdog: arm_twd: explain the frequency decrease path
+
+Separate an invalid frequency from the case where a valid rate
+decrease must wait for POST.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/watchdog/arm_twd_wdt.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+--- a/drivers/watchdog/arm_twd_wdt.c
++++ b/drivers/watchdog/arm_twd_wdt.c
+@@ -372,8 +372,11 @@ static int twd_wdt_cpufreq_notify(struct
+ 	if (wdt->reference_rate && !wdt->reference_freq && event == CPUFREQ_PRECHANGE)
+ 		wdt->reference_freq = freqs->old;
+ 
+-	if (!wdt->reference_freq || !freqs->new ||
+-	    (event == CPUFREQ_PRECHANGE && freqs->new <= freqs->old))
++	if (!wdt->reference_freq || !freqs->new)
++		return NOTIFY_OK;
++
++	/* Keep the old, higher rate until the downward transition finishes. */
++	if (event == CPUFREQ_PRECHANGE && freqs->new <= freqs->old)
+ 		return NOTIFY_OK;
+ 
+ 	/* Failed transitions are reported as a second, reverse transition. */

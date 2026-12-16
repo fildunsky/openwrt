@@ -1,0 +1,50 @@
+From bcf3eb0584fffe8e44673bc00fec1703e41c574f Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 22:11:28 +0300
+Subject: [PATCH] ARM: goldengate: accept both CPU release address widths
+
+The ARM CPU binding permits both one and two cells. Read the
+address without dropping the high word, reject malformed or
+unaligned values and check that ioremap can represent it.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ arch/arm/mach-goldengate/platsmp.c | 19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+--- a/arch/arm/mach-goldengate/platsmp.c
++++ b/arch/arm/mach-goldengate/platsmp.c
+@@ -17,22 +17,25 @@
+ 
+ static int cs75xx_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ {
+-	struct device_node *np;
++	struct device_node *np __free(device_node) = of_get_cpu_node(cpu, NULL);
++	const __be32 *prop;
+ 	void __iomem *release;
+ 	u64 addr;
+-	int ret;
++	int len;
+ 
+-	np = of_get_cpu_node(cpu, NULL);
+ 	if (!np)
+ 		return -ENODEV;
+ 
+-	ret = of_property_read_u64(np, "cpu-release-addr", &addr);
+-	of_node_put(np);
+-	if (ret) {
+-		pr_err("CPU%u: missing cpu-release-addr\n", cpu);
+-		return ret;
++	prop = of_get_property(np, "cpu-release-addr", &len);
++	if (!prop || (len != sizeof(u32) && len != sizeof(u64))) {
++		pr_err("CPU%u: missing or invalid cpu-release-addr\n", cpu);
++		return -EINVAL;
+ 	}
+ 
++	addr = of_read_number(prop, len / sizeof(*prop));
++	if (addr > PHYS_ADDR_MAX || !IS_ALIGNED(addr, sizeof(u32)))
++		return -EINVAL;
++
+ 	release = ioremap(addr, sizeof(u32));
+ 	if (!release)
+ 		return -ENOMEM;

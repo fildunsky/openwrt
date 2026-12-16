@@ -1,0 +1,24 @@
+From e859d97c47f1977b23d8502778f15049b7a295eb Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 01:30:11 +0300
+Subject: [PATCH] ARM: goldengate: enable the Cortex-A9 debug access workaround
+
+Catch undefined instructions on debug register reads when
+external debug access is disabled. Select the same workaround
+in a standalone build as on Armada 38x.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ arch/arm/mach-goldengate/Kconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+--- a/arch/arm/mach-goldengate/Kconfig
++++ b/arch/arm/mach-goldengate/Kconfig
+@@ -3,6 +3,7 @@ config ARCH_CORTINA_ACCESS
+ 	bool "Cortina Systems CS75xx (Goldengate G2)"
+ 	depends on ARCH_MULTI_V7
+ 	select ARM_ERRATA_754322
++	select ARM_ERRATA_764319
+ 	select ARM_ERRATA_764369 if SMP
+ 	select ARM_GIC
+ 	select ARM_GLOBAL_TIMER

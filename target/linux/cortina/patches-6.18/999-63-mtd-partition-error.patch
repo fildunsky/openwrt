@@ -1,0 +1,47 @@
+From 80395b118c4e08a8678fe30b8b008e3acf33f6a1 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 17:32:31 +0300
+Subject: [PATCH] mtd: keep the standard partition removal error handling
+
+A partition lookup failure does not establish that the child
+has already gone. Keep the upstream return path for errors.
+Retain the module reference across the device callbacks.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/mtdcore.c | 14 +++++---------
+ 1 file changed, 5 insertions(+), 9 deletions(-)
+
+--- a/drivers/mtd/mtdcore.c
++++ b/drivers/mtd/mtdcore.c
+@@ -1206,7 +1206,7 @@ EXPORT_SYMBOL_GPL(mtd_device_parse_regis
+  */
+ int mtd_device_unregister(struct mtd_info *master)
+ {
+-	int err, ret;
++	int err;
+ 
+ 	if (master->_reboot) {
+ 		unregister_reboot_notifier(&master->reboot_notifier);
+@@ -1217,17 +1217,13 @@ int mtd_device_unregister(struct mtd_inf
+ 	nvmem_unregister(master->otp_factory_nvmem);
+ 
+ 	err = del_mtd_partitions(master);
+-	if (err && err != -ENODEV)
++	if (err)
+ 		return err;
+ 
+-	/* An already absent partition does not prevent removing the master. */
+-	if (device_is_registered(&master->dev)) {
+-		ret = del_mtd_device(master);
+-		if (!err)
+-			err = ret;
+-	}
++	if (!device_is_registered(&master->dev))
++		return 0;
+ 
+-	return err;
++	return del_mtd_device(master);
+ }
+ EXPORT_SYMBOL_GPL(mtd_device_unregister);
+ 

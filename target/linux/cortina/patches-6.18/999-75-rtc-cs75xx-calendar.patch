@@ -1,0 +1,99 @@
+From d0afe8e46f92e2fd7454b42f70fbaee3d822efb2 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 23:44:01 +0300
+Subject: [PATCH] rtc: cs75xx: check the physical calendar and register window
+
+Validate the calendar after any range adjustment by the core
+and before entering the write sequence. Retry an interrupted
+sample even if the seconds field has wrapped to the same value.
+Check that the last calendar register fits in the resource.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/rtc/rtc-cs75xx.c | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+--- a/drivers/rtc/rtc-cs75xx.c
++++ b/drivers/rtc/rtc-cs75xx.c
+@@ -9,6 +9,7 @@
+ #include <linux/bcd.h>
+ #include <linux/io.h>
+ #include <linux/of.h>
++#include <linux/timekeeping.h>
+ 
+ #define DRV_NAME	"cs75xx-rtc"
+ 
+@@ -61,6 +62,9 @@ static bool g2_rtc_valid_bcd(u8 sec, u8
+ 
+ static bool g2_rtc_valid_calendar(const struct rtc_time *tm)
+ {
++	if (tm->tm_year < -1900 || tm->tm_year > 9999 - 1900)
++		return false;
++
+ 	/* Check the month before indexing the month length table. */
+ 	if ((unsigned int)tm->tm_mon >= 12)
+ 		return false;
+@@ -68,7 +72,9 @@ static bool g2_rtc_valid_calendar(const
+ 	if (tm->tm_mday < 1 || tm->tm_mday > rtc_month_days(tm->tm_mon, tm->tm_year + 1900))
+ 		return false;
+ 
+-	return tm->tm_hour < 24 && tm->tm_min < 60 && tm->tm_sec < 60;
++	return (unsigned int)tm->tm_hour < 24 &&
++	       (unsigned int)tm->tm_min < 60 &&
++	       (unsigned int)tm->tm_sec < 60;
+ }
+ 
+ static int g2_rtc_gettime(struct device *dev, struct rtc_time *tm)
+@@ -83,6 +89,8 @@ static int g2_rtc_gettime(struct device
+ 		return -EINVAL;
+ 
+ 	for (retry = 0; retry < 3; retry++) {
++		time64_t start = ktime_get_seconds();
++
+ 		sec = g2_rtc_readb(p, G2_RTC_RTCSEC);
+ 		min = g2_rtc_readb(p, G2_RTC_RTCMIN);
+ 		hour = g2_rtc_readb(p, G2_RTC_RTCHOUR);
+@@ -90,7 +98,8 @@ static int g2_rtc_gettime(struct device
+ 		mon = g2_rtc_readb(p, G2_RTC_RTCMON);
+ 		year = g2_rtc_readl(p, G2_RTC_RTCYEAR) & 0xffff;
+ 		/* Retry if the counter advanced while reading the calendar. */
+-		if (sec != g2_rtc_readb(p, G2_RTC_RTCSEC))
++		/* A preempted reader can miss a whole turn of the seconds field. */
++		if (sec != g2_rtc_readb(p, G2_RTC_RTCSEC) || ktime_get_seconds() != start)
+ 			continue;
+ 
+ 		if (!g2_rtc_valid_bcd(sec, min, hour, day, mon, year))
+@@ -117,7 +126,12 @@ static int g2_rtc_gettime(struct device
+ static int g2_rtc_settime(struct device *dev, struct rtc_time *tm)
+ {
+ 	struct g2_rtc *p = dev_get_drvdata(dev);
+-	int year = tm->tm_year + 1900;
++	int year;
++
++	/* The core can shift the requested date into the hardware range. */
++	if (!g2_rtc_valid_calendar(tm))
++		return -EINVAL;
++	year = tm->tm_year + 1900;
+ 
+ 	g2_rtc_update_bits(p, G2_RTC_RTCCON,
+ 			   G2_RTC_RTCCON_CLKRST | G2_RTC_RTCCON_RTCEN | G2_RTC_RTCCON_STARTB,
+@@ -144,15 +158,18 @@ static const struct rtc_class_ops g2_rtc
+ static int g2_rtc_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	struct resource *res;
+ 	struct g2_rtc *p;
+ 
+ 	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
+ 	if (!p)
+ 		return -ENOMEM;
+ 
+-	p->base = devm_platform_ioremap_resource(pdev, 0);
++	p->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+ 	if (IS_ERR(p->base))
+ 		return PTR_ERR(p->base);
++	if (resource_size(res) < G2_RTC_RTCYEAR + sizeof(u32))
++		return dev_err_probe(dev, -EINVAL, "RTC register window too small\n");
+ 
+ 	platform_set_drvdata(pdev, p);
+ 

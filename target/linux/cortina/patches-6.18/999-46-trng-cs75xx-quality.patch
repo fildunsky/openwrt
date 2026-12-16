@@ -1,0 +1,26 @@
+From f3dae42105323d39c6b6f4d3ac482a3218832b93 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 13:11:02 +0300
+Subject: [PATCH] hwrng: cs75xx: use the minimum quality until characterized
+
+There is no measurement supporting the old value of 512.
+The hwrng core substitutes the maximum for a zero initializer.
+Use the lowest nonzero setting as a conservative policy.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/char/hw_random/cs75xx-trng.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+--- a/drivers/char/hw_random/cs75xx-trng.c
++++ b/drivers/char/hw_random/cs75xx-trng.c
+@@ -255,7 +255,8 @@ static int cs75xx_trng_probe(struct plat
+ 	t->rng.init = cs75xx_trng_init;
+ 	t->rng.cleanup = cs75xx_trng_cleanup;
+ 	t->rng.read = cs75xx_trng_read;
+-	t->rng.quality = 512;
++	/* No measured entropy estimate. Zero would select the maximum. */
++	t->rng.quality = 1;
+ 
+ 	/* Release in reverse order, after the last hwrng user is gone. */
+ 	ret = devm_add_action_or_reset(dev, cs75xx_trng_drain, t);

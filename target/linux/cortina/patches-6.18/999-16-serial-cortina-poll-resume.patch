@@ -1,0 +1,76 @@
+From 7ed355d9cb64a141f0b9d257edea48697a7f61ac Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 05:27:49 +0300
+Subject: [PATCH] serial: cortina: preserve polled lines across system sleep
+
+Serial core skips startup and termios on resume for a polling
+port without an open TTY. Preserve the line configuration and
+RX sampling point for that case. Leave wakeup, console and
+active TTY paths to serial core.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 38 +++++++++++++++++++++++++++++--
+ 1 file changed, 36 insertions(+), 2 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -67,6 +67,8 @@
+ struct cortina_uart_port {
+ 	struct uart_port port;
+ 	struct clk *clk;
++	u32 poll_cfg;
++	u32 poll_sample;
+ };
+ 
+ static struct cortina_uart_port *cortina_uart_ports[CORTINA_UART_NR_PORTS];
+@@ -649,15 +651,47 @@ static void cortina_uart_remove(struct p
+ static int cortina_uart_suspend(struct device *dev)
+ {
+ 	struct cortina_uart_port *up = dev_get_drvdata(dev);
++	struct uart_port *port = &up->port;
++	int ret;
++
++	up->poll_cfg = 0;
++	ret = uart_suspend_port(&cortina_uart_driver, port);
++	if (ret)
++		return ret;
++
++	/* Leave wakeup lines and ports kept awake by the core alone. */
++	if (!IS_ENABLED(CONFIG_CONSOLE_POLL) || !port->suspended)
++		return 0;
++
++	/* Serial core restores consoles and open TTYs, but skips polling. */
++	if (uart_console(port) || tty_port_suspended(&port->state->port))
++		return 0;
++
++	guard(uart_port_lock_irqsave)(port);
++
++	/* An unused port has never had its frame timing set up. */
++	if (!port->frame_time)
++		return 0;
+ 
+-	return uart_suspend_port(&cortina_uart_driver, &up->port);
++	up->poll_cfg = readl(port->membase + CORTINA_UART_CFG);
++	up->poll_sample = readl(port->membase + CORTINA_UART_RX_SAMPLE);
++	return 0;
+ }
+ 
+ static int cortina_uart_resume(struct device *dev)
+ {
+ 	struct cortina_uart_port *up = dev_get_drvdata(dev);
++	struct uart_port *port = &up->port;
++
++	if (up->poll_cfg & CORTINA_UART_CFG_EN) {
++		guard(uart_port_lock_irqsave)(port);
++
++		writel(up->poll_sample, port->membase + CORTINA_UART_RX_SAMPLE);
++		writel(up->poll_cfg, port->membase + CORTINA_UART_CFG);
++		up->poll_cfg = 0;
++	}
+ 
+-	return uart_resume_port(&cortina_uart_driver, &up->port);
++	return uart_resume_port(&cortina_uart_driver, port);
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(cortina_uart_pm_ops, cortina_uart_suspend,

@@ -1,0 +1,99 @@
+From aa5ec078e8ff0df6578ed1aecc9d5f138eb575aa Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 15:41:21 +0300
+Subject: [PATCH] dt-bindings: PCI: cs7542: describe the Root Port and INTx map
+
+Use the single Root Port at device zero and function zero.
+Describe the four pins and the mask used by the local domain.
+Reject both forms of the host reset GPIO property. Keep the
+number of resource names within the controller limits.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/pci/cortina,cs7542-pcie.yaml     | 39 ++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 1 deletion(-)
+
+--- a/Documentation/devicetree/bindings/pci/cortina,cs7542-pcie.yaml
++++ b/Documentation/devicetree/bindings/pci/cortina,cs7542-pcie.yaml
+@@ -37,21 +37,48 @@ properties:
+   clocks:
+     maxItems: 1
+ 
++  clock-names:
++    maxItems: 1
++
+   interrupts:
+     maxItems: 1
+ 
+   interrupt-names:
+     const: msi
+ 
++  "#interrupt-cells":
++    const: 1
++
++  interrupt-map-mask:
++    items:
++      - const: 0
++      - const: 0
++      - const: 0
++      - const: 7
++
++  interrupt-map:
++    description:
++      Route INTA to INTD to inputs 1 to 4 of the local interrupt
++      controller, preserving the PCI interrupt pin number.
++    minItems: 4
++    maxItems: 4
++
+   resets:
+     maxItems: 1
+ 
++  reset-names:
++    maxItems: 1
++
+   phys:
+     maxItems: 1
+ 
++  phy-names:
++    maxItems: 1
++
+   num-lanes:
+     const: 1
+ 
++  reset-gpio: false
+   reset-gpios: false
+ 
+   interrupt-controller:
+@@ -72,7 +99,7 @@ properties:
+     $ref: '#/$defs/root-port'
+ 
+ patternProperties:
+-  "^(?!pcie@0,0$)pcie?@": false
++  "^(?!pcie@0,0$).*@": false
+ 
+ $defs:
+   root-port:
+@@ -83,6 +110,15 @@ $defs:
+       The single Root Port of this controller. Endpoint PERST# belongs to
+       this port, rather than the host bridge.
+     properties:
++      reg:
++        items:
++          - items:
++              - const: 0
++              - const: 0
++              - const: 0
++              - const: 0
++              - const: 0
++
+       reset-gpios:
+         maxItems: 1
+         description: Optional active-low endpoint PERST#
+@@ -106,6 +142,7 @@ required:
+   - num-lanes
+   - pcie@0,0
+   - interrupt-controller
++  - "#interrupt-cells"
+   - interrupt-map
+   - interrupt-map-mask
+ 

@@ -1,0 +1,30 @@
+From aba2ddf9ebd2b185352f57e689ae956901322fcf Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 23:44:36 +0300
+Subject: [PATCH] irqchip: cs75xx: preserve cascade delivery across suspend
+
+Changing from a chained handler to a regular action loses the
+parent exemption in suspend_device_irq(). Keep the dedicated
+parent active for child handlers that must run during suspend.
+This does not configure the line as a wake source.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/irqchip/irq-cs75xx.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+--- a/drivers/irqchip/irq-cs75xx.c
++++ b/drivers/irqchip/irq-cs75xx.c
+@@ -62,9 +62,9 @@ static int __init cs75xx_intc_domain_ini
+ {
+ 	const struct cs75xx_intc_setup *setup = domain->init_data;
+ 
+-	/* Dispatch the peripheral IRQs in hard IRQ context. */
+-	return request_irq(setup->parent_irq, cs75xx_intc_handler, IRQF_NO_THREAD,
+-			   "cs75xx-intc", domain);
++	/* Keep the cascade available to children using IRQF_NO_SUSPEND. */
++	return request_irq(setup->parent_irq, cs75xx_intc_handler,
++			   IRQF_NO_THREAD | IRQF_NO_SUSPEND, "cs75xx-intc", domain);
+ }
+ 
+ static int __init cs75xx_intc_init(struct device_node *np, struct device_node *parent)

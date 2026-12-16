@@ -1,0 +1,76 @@
+From 145609f7c556cd14edee51468953757e0b7a9aef Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 18:07:42 +0300
+Subject: [PATCH] arm: cortina: flush CPU release and handle stopped UART TX
+
+Use the ARM startup address and read back the release write.
+Respect a stopped normal queue after sending a priority byte
+and enforce a lower bound for the UART frame time calculation.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ arch/arm/mach-goldengate/platsmp.c |  4 +++-
+ drivers/tty/serial/cortina-uart.c  | 20 +++++++++++++-------
+ 2 files changed, 16 insertions(+), 8 deletions(-)
+
+--- a/arch/arm/mach-goldengate/platsmp.c
++++ b/arch/arm/mach-goldengate/platsmp.c
+@@ -37,7 +37,9 @@ static int cs75xx_boot_secondary(unsigne
+ 	if (!release)
+ 		return -ENOMEM;
+ 
+-	writel(__pa_symbol(secondary_startup), release);
++	writel(__pa_symbol(secondary_startup_arm), release);
++	/* Flush the posted write before waking the secondary CPU. */
++	readl(release);
+ 	iounmap(release);
+ 
+ 	/* The secondary core waits in WFI, wake it up */
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -121,6 +121,7 @@ static void cortina_uart_stop_tx(struct
+ 
+ static void cortina_uart_tx_chars(struct uart_port *port)
+ {
++	unsigned int pending;
+ 	u8 ch;
+ 
+ 	/* A priority byte still needs the IRQ if the FIFO is full. */
+@@ -128,10 +129,14 @@ static void cortina_uart_tx_chars(struct
+ 			     CORTINA_UART_INFO_TX_FULL))
+ 		return;
+ 
+-	uart_port_tx(port, ch,
+-		     !(readl(port->membase + CORTINA_UART_INFO) &
+-		       CORTINA_UART_INFO_TX_FULL),
+-		     writel(ch, port->membase + CORTINA_UART_TXDAT));
++	pending = uart_port_tx(port, ch,
++			       !(readl(port->membase + CORTINA_UART_INFO) &
++				 CORTINA_UART_INFO_TX_FULL),
++			       writel(ch, port->membase + CORTINA_UART_TXDAT));
++
++	/* An x_char can restart TX while the normal queue is stopped. */
++	if (pending && !port->x_char && uart_tx_stopped(port))
++		cortina_uart_stop_tx(port);
+ }
+ 
+ static void cortina_uart_start_tx(struct uart_port *port)
+@@ -287,14 +292,15 @@ static void cortina_uart_set_termios(str
+ 				     struct ktermios *termios,
+ 				     const struct ktermios *old)
+ {
+-	unsigned int baud, div;
++	unsigned int baud, div, min_baud;
+ 	u32 cfg;
+ 
+ 	/* No hardware flow control or mark/space parity support */
+ 	termios->c_cflag &= ~(CRTSCTS | CMSPAR);
+ 
+-	baud = uart_get_baud_rate(port, termios, old,
+-				  DIV_ROUND_UP(port->uartclk, CORTINA_UART_DIV_MAX),
++	/* Keep the frame time in range even with slow input clocks. */
++	min_baud = DIV_ROUND_UP(port->uartclk, CORTINA_UART_DIV_MAX);
++	baud = uart_get_baud_rate(port, termios, old, max(50U, min_baud),
+ 				  port->uartclk / CORTINA_UART_DIV_MIN);
+ 	div = DIV_ROUND_CLOSEST(port->uartclk, baud);
+ 	baud = DIV_ROUND_CLOSEST(port->uartclk, div);

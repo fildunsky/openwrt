@@ -1,0 +1,40 @@
+From b1c35d3983ce61d13e254293bc231e511d2c4b15 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 20:26:28 +0300
+Subject: [PATCH] serial: cortina: reserve aliases for ports that probe later
+
+A UART without a serial alias can take the console line before
+the corresponding port probes. Reserve aliases on all available
+compatible nodes when selecting a fallback line.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -579,8 +579,22 @@ static int cortina_uart_probe(struct pla
+ 
+ 	id = of_alias_get_id(dev->of_node, "serial");
+ 	if (id < 0) {
++		struct device_node *np;
++		unsigned long reserved = 0;
++		int alias;
++
++		/* Keep serial aliases free even if those ports probe later. */
++		for_each_compatible_node(np, NULL, "cortina,cs7542-uart") {
++			if (!of_device_is_available(np))
++				continue;
++
++			alias = of_alias_get_id(np, "serial");
++			if (alias >= 0 && alias < CORTINA_UART_NR_PORTS)
++				reserved |= BIT(alias);
++		}
++
+ 		for (id = 0; id < CORTINA_UART_NR_PORTS; id++)
+-			if (!cortina_uart_ports[id])
++			if (!cortina_uart_ports[id] && !(reserved & BIT(id)))
+ 				break;
+ 	}
+ 	if (id >= CORTINA_UART_NR_PORTS)

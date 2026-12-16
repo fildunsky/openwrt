@@ -1,0 +1,23 @@
+From 9ae5c0c54f453af315a0c8808b8b854b369e4438 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 02:22:53 +0300
+Subject: [PATCH] pinctrl: cs7542: make the SoC pin controller built-in
+
+Use a built-in driver for the permanent GPIO range provider.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pinctrl/Kconfig | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/drivers/pinctrl/Kconfig
++++ b/drivers/pinctrl/Kconfig
+@@ -167,7 +167,7 @@ config PINCTRL_BM1880
+ 	  Pinctrl driver for Bitmain BM1880 SoC.
+ 
+ config PINCTRL_CS7542
+-	tristate "Cortina Systems CS7542 pin multiplexer"
++	bool "Cortina Systems CS7542 pin multiplexer"
+ 	depends on OF && HAS_IOMEM
+ 	select MFD_SYSCON
+ 	select PINMUX

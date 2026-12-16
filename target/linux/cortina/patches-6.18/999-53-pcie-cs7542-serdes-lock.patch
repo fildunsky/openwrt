@@ -1,0 +1,79 @@
+From b6f9f1e410edb3d4472b867d5f095b98bcb90ddf Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 15:45:12 +0300
+Subject: [PATCH] PCI: cs7542: wait for the SerDes device lock
+
+The three hosts can probe against a bound supplier at the same
+time. Lock contention alone has no deferred probe trigger. Wait
+for the separate SerDes and check its state under the lock.
+Use scoped references and report link creation failures.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 41 +++++++++---------------
+ 1 file changed, 16 insertions(+), 25 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -12,7 +12,6 @@
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/of_pci.h>
+-#include <linux/of_platform.h>
+ #include <linux/pci.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
+@@ -117,37 +116,29 @@ static DEFINE_MUTEX(perst_lock);
+ 
+ static int cortina_pcie_link_serdes(struct device *dev)
+ {
+-	struct platform_device *serdes;
+-	struct device_node *np;
+-	int ret = -EPROBE_DEFER;
++	struct device_node *np __free(device_node) = of_parse_phandle(dev->of_node, "phys", 0);
++	struct device *serdes __free(put_device) = NULL;
+ 
+-	/*
+-	 * phy_get() holds the PHY device, but the platform driver owns its
+-	 * private data and reference clock. Order host removal before the
+-	 * supplier's unbind notification, including on a retained link.
+-	 */
+-	np = of_parse_phandle(dev->of_node, "phys", 0);
+-	if (!np)
+-		return -EINVAL;
+-	serdes = of_find_device_by_node(np);
+-	of_node_put(np);
++	if (!of_device_is_available(np) || !of_device_is_compatible(np, "cortina,cs7542-serdes"))
++		return dev_err_probe(dev, -EINVAL, "missing CS7542 SerDes\n");
++
++	serdes = bus_find_device_by_of_node(&platform_bus_type, np);
+ 	if (!serdes)
+ 		return -EPROBE_DEFER;
+ 
+ 	/*
+-	 * Keep the supplier bound while adding the managed link. Unbind
+-	 * drops the device lock while it waits for consumers, so also
+-	 * check the supplier state. Probe already holds the host lock.
++	 * The SerDes is a separate platform device. Wait for its device
++	 * lock here. Contention alone does not trigger deferred probing.
++	 * Unbind can drop this lock while detaching consumers.
+ 	 */
+-	if (device_trylock(&serdes->dev)) {
+-		if (device_link_supplier_ready(&serdes->dev) &&
+-		    device_link_add(dev, &serdes->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+-			ret = 0;
+-		device_unlock(&serdes->dev);
+-	}
++	guard(device)(serdes);
++	if (!device_link_supplier_ready(serdes))
++		return -EPROBE_DEFER;
++
++	if (!device_link_add(dev, serdes, DL_FLAG_AUTOREMOVE_CONSUMER))
++		return dev_err_probe(dev, -EINVAL, "cannot link SerDes provider\n");
+ 
+-	put_device(&serdes->dev);
+-	return ret;
++	return 0;
+ }
+ 
+ static bool cortina_pcie_keep_link(struct cortina_pcie *cp)

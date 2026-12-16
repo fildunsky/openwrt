@@ -1,0 +1,75 @@
+From 4810059c20ddf11afa2774bb7c584365f71bca97 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 11:27:52 +0300
+Subject: [PATCH] serial: cortina: restore idle polled consoles after serial
+ resume
+
+Polling can override the console rate without updating the saved
+console settings. Restore the actual divider, sampling point and
+frame timing after the core resumes an idle console. An active
+TTY still gets its own settings from serial core.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -71,6 +71,7 @@ struct cortina_uart_port {
+ 	bool tty_suspended;
+ 	u32 poll_cfg;
+ 	u32 poll_sample;
++	unsigned int poll_frame_time;
+ };
+ 
+ static struct cortina_uart_port *cortina_uart_ports[CORTINA_UART_NR_PORTS];
+@@ -679,16 +680,20 @@ static int cortina_uart_suspend(struct d
+ 	if (!IS_ENABLED(CONFIG_CONSOLE_POLL) || !port->suspended)
+ 		return 0;
+ 
+-	/* Serial core restores consoles and open TTYs, but skips polling. */
+-	if (uart_console(port) || up->tty_suspended)
++	/* An open TTY will have its line settings restored by serial core. */
++	if (up->tty_suspended)
+ 		return 0;
+ 
+ 	guard(uart_port_lock_irqsave)(port);
+ 
+-	/* An unused port has never had its frame timing set up. */
++	/*
++	 * A poll request on an open TTY skips poll_init(). Keep any line
++	 * that was configured, even if the TTY has since been closed.
++	 */
+ 	if (!port->frame_time)
+ 		return 0;
+ 
++	up->poll_frame_time = port->frame_time;
+ 	up->poll_cfg = readl(port->membase + CORTINA_UART_CFG);
+ 	up->poll_sample = readl(port->membase + CORTINA_UART_RX_SAMPLE);
+ 	return 0;
+@@ -698,16 +703,23 @@ static int cortina_uart_resume(struct de
+ {
+ 	struct cortina_uart_port *up = dev_get_drvdata(dev);
+ 	struct uart_port *port = &up->port;
++	int ret;
++
++	/* Console resume can overwrite the options set by a polling client. */
++	ret = uart_resume_port(&cortina_uart_driver, port);
++	if (ret)
++		return ret;
+ 
+ 	if (up->poll_cfg & CORTINA_UART_CFG_EN) {
+ 		guard(uart_port_lock_irqsave)(port);
+ 
++		WRITE_ONCE(port->frame_time, up->poll_frame_time);
+ 		writel(up->poll_sample, port->membase + CORTINA_UART_RX_SAMPLE);
+ 		writel(up->poll_cfg, port->membase + CORTINA_UART_CFG);
+ 		up->poll_cfg = 0;
+ 	}
+ 
+-	return uart_resume_port(&cortina_uart_driver, port);
++	return 0;
+ }
+ 
+ static DEFINE_SIMPLE_DEV_PM_OPS(cortina_uart_pm_ops, cortina_uart_suspend,

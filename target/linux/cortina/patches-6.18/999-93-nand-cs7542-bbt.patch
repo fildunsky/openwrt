@@ -1,0 +1,105 @@
+From f0d6b0300815888f3da50129d2e25f6b303a9c60 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 08:01:38 +0300
+Subject: [PATCH] mtd: rawnand: cs752x: validate ECC before scanning the BBT
+
+Defer nand_create_bbt() until the selected ECC configuration
+has been checked against the chip. Reject unsupported software
+engines and chips that need scrambling.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/cs752x_nand.c | 54 +++++++++++++++++++++++++++---
+ 1 file changed, 50 insertions(+), 4 deletions(-)
+
+--- a/drivers/mtd/nand/raw/cs752x_nand.c
++++ b/drivers/mtd/nand/raw/cs752x_nand.c
+@@ -688,6 +688,44 @@ static bool cs752x_nand_hamming_supporte
+ 	return true;
+ }
+ 
++static int cs752x_nand_sw_ecc(struct nand_chip *chip)
++{
++	struct nand_ecc_ctrl *ecc = &chip->ecc;
++	struct mtd_info *mtd = nand_to_mtd(chip);
++
++	if (ecc->placement != NAND_ECC_PLACEMENT_UNKNOWN &&
++	    ecc->placement != NAND_ECC_PLACEMENT_OOB)
++		return -EOPNOTSUPP;
++
++	if (ecc->algo == NAND_ECC_ALGO_UNKNOWN)
++		ecc->algo = NAND_ECC_ALGO_HAMMING;
++
++	switch (ecc->algo) {
++	case NAND_ECC_ALGO_HAMMING:
++		if (!IS_ENABLED(CONFIG_MTD_NAND_ECC_SW_HAMMING))
++			return -EOPNOTSUPP;
++		if (ecc->strength > 1 || (ecc->size && ecc->size != 256 && ecc->size != 512))
++			return -EINVAL;
++		if (mtd->oobsize != 8 && mtd->oobsize != 16 &&
++		    mtd->oobsize != 64 && mtd->oobsize != 128)
++			return -EOPNOTSUPP;
++		return 0;
++	case NAND_ECC_ALGO_BCH:
++		if (!IS_ENABLED(CONFIG_MTD_NAND_ECC_SW_BCH) || mtd->oobsize < 64)
++			return -EOPNOTSUPP;
++		if (chip->base.ecc.user_conf.flags & NAND_ECC_MAXIMIZE_STRENGTH)
++			return mtd->writesize >= SZ_1K ? 0 : -EINVAL;
++		/* The core defaults to 4 bits per 512 bytes if both are absent. */
++		if (!ecc->size)
++			return ecc->strength ? -EINVAL : 0;
++		if (!ecc->strength || mtd->writesize % ecc->size)
++			return -EINVAL;
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static int cs752x_nand_attach_chip(struct nand_chip *chip)
+ {
+ 	struct mtd_info *mtd = nand_to_mtd(chip);
+@@ -695,7 +733,7 @@ static int cs752x_nand_attach_chip(struc
+ 	int ecc_total, ret;
+ 	u32 mode;
+ 
+-	if (chip->options & NAND_BUSWIDTH_16)
++	if (chip->options & (NAND_BUSWIDTH_16 | NAND_NEED_SCRAMBLING))
+ 		return -EOPNOTSUPP;
+ 
+ 	/* The transfer count must include spare data. */
+@@ -733,9 +771,11 @@ static int cs752x_nand_attach_chip(struc
+ 		chip->ecc.write_page = nand_monolithic_write_page_raw;
+ 		fallthrough;
+ 	case NAND_ECC_ENGINE_TYPE_SOFT:
+-		if (chip->ecc.engine_type == NAND_ECC_ENGINE_TYPE_SOFT &&
+-		    chip->ecc.algo == NAND_ECC_ALGO_UNKNOWN)
+-			chip->ecc.algo = NAND_ECC_ALGO_HAMMING;
++		if (chip->ecc.engine_type == NAND_ECC_ENGINE_TYPE_SOFT) {
++			ret = cs752x_nand_sw_ecc(chip);
++			if (ret)
++				return ret;
++		}
+ 		ret = check_flash_ctrl_status(h);
+ 		if (ret)
+ 			return ret;
+@@ -952,6 +992,8 @@ static int cs752x_nand_probe(struct plat
+ 	nand_set_controller_data(chip, h);
+ 	mtd->dev.parent = dev;
+ 
++	/* A flash-based BBT can be written during its initial scan. */
++	chip->options |= NAND_SKIP_BBTSCAN;
+ 	err = nand_scan(chip, 1);
+ 	if (err)
+ 		return dev_err_probe(dev, err, "NAND scan failed\n");
+@@ -961,6 +1003,10 @@ static int cs752x_nand_probe(struct plat
+ 	    !nand_ecc_is_strong_enough(&chip->base))
+ 		return dev_err_probe(dev, -EINVAL, "insufficient NAND ECC strength\n");
+ 
++	err = nand_create_bbt(chip);
++	if (err)
++		return dev_err_probe(dev, err, "BBT scan failed\n");
++
+ 	mtd->_get_device = cs752x_nand_mtd_get;
+ 	mtd->_put_device = cs752x_nand_mtd_put;
+ 	/* Register polling can sleep. Do not expose a panic-write path. */

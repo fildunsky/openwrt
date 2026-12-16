@@ -1,0 +1,26 @@
+From 8c3b2adac44dac1d321b8da9a543eb78186f6270 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 15:36:44 +0300
+Subject: [PATCH] PCI: cs7542: keep bridge resets on the recovery path
+
+Reject writes that set the bus reset bit directly. The host
+callback runs the additional sequence needed to restore DBI.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -552,6 +552,10 @@ static int cortina_pcie_wr_own_conf(stru
+ 		ret = PCIBIOS_DEVICE_NOT_FOUND;
+ 	else if (where >= RC_CFG_LIMIT || size > RC_CFG_LIMIT - where)
+ 		ret = PCIBIOS_SUCCESSFUL;
++	/* Only reset_root_port can restore DBI access after a bus reset. */
++	else if (where <= PCI_BRIDGE_CONTROL && where + size > PCI_BRIDGE_CONTROL &&
++		 (val >> (8 * (PCI_BRIDGE_CONTROL - where))) & PCI_BRIDGE_CTL_BUS_RESET)
++		ret = PCIBIOS_SET_FAILED;
+ 	else
+ 		ret = pci_generic_config_write(bus, devfn, where, size, val);
+ 	raw_spin_unlock_irqrestore(&cp->lock, flags);

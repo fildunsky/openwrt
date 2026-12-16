@@ -1,0 +1,30 @@
+From 732261ccc05365d6e211aade8b94df60587d4d5b Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 08:57:46 +0300
+Subject: [PATCH] PCI: cs7542: separate the live link check from reset state
+
+Keep the software state checks together and explain when the
+controller must distinguish a lost link from an empty slot.
+Preserve the lock and the order of register reads.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -225,9 +225,11 @@ static enum dw_pcie_ltssm cortina_pcie_g
+ 	struct cortina_pcie *cp = to_cortina_pcie(pci);
+ 
+ 	guard(raw_spinlock_irqsave)(&cp->lock);
++	if (cp->resetting || cp->link_lost)
++		return DW_PCIE_LTSSM_UNKNOWN;
++
+ 	/* A lost, previously trained link is not an empty slot. */
+-	if (cp->resetting || cp->link_lost ||
+-	    (cp->monitor_link && !cortina_pcie_link_active(cp)))
++	if (cp->monitor_link && !cortina_pcie_link_active(cp))
+ 		return DW_PCIE_LTSSM_UNKNOWN;
+ 
+ 	return FIELD_GET(APP_LTSSM_STATE, readl(cp->app + APP_PM_STATUS));

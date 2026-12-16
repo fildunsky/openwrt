@@ -1,0 +1,82 @@
+From 45d2c923d4c4a698d84b66faaf3cf337ec93beba Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 21:15:23 +0300
+Subject: [PATCH] dt-bindings: mtd: cortina: check chip select and Hamming
+ steps
+
+Match each NAND unit address to its chip select and constrain
+explicit hardware Hamming configurations to the available
+correction strength and step sizes.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/mtd/cortina,cs7542-nand.yaml     | 49 ++++++++++++++++---
+ 1 file changed, 41 insertions(+), 8 deletions(-)
+
+--- a/Documentation/devicetree/bindings/mtd/cortina,cs7542-nand.yaml
++++ b/Documentation/devicetree/bindings/mtd/cortina,cs7542-nand.yaml
+@@ -20,6 +20,35 @@ description:
+ allOf:
+   - $ref: nand-controller.yaml#
+ 
++$defs:
++  nand:
++    type: object
++    $ref: raw-nand-chip.yaml#
++    unevaluatedProperties: false
++
++    properties:
++      reg:
++        maxItems: 1
++
++    if:
++      properties:
++        nand-ecc-algo:
++          const: hamming
++        nand-ecc-mode:
++          enum: [hw, hw_syndrome]
++      required:
++        - nand-ecc-algo
++      not:
++        anyOf:
++          - required: [nand-use-soft-ecc-engine]
++          - required: [nand-no-ecc-engine]
++    then:
++      properties:
++        nand-ecc-step-size:
++          enum: [256, 512]
++        nand-ecc-strength:
++          const: 1
++
+ properties:
+   compatible:
+     const: cortina,cs7542-nand
+@@ -51,16 +80,20 @@ properties:
+     description: Reset shared by the NAND, parallel NOR and serial flash
+       interfaces in the flash controller
+ 
+-patternProperties:
+-  "^nand@[2-9a-f]$": false
+-  "^nand@[01]$":
+-    type: object
+-    $ref: raw-nand-chip.yaml#
++  nand@0:
++    $ref: "#/$defs/nand"
+     properties:
+       reg:
+-        minimum: 0
+-        maximum: 1
+-    unevaluatedProperties: false
++        const: 0
++
++  nand@1:
++    $ref: "#/$defs/nand"
++    properties:
++      reg:
++        const: 1
++
++patternProperties:
++  "^nand@[2-9a-f]$": false
+ 
+ required:
+   - compatible

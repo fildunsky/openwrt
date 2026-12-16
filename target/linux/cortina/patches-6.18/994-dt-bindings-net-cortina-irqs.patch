@@ -1,0 +1,51 @@
+From f34c94272ce9b2c87c717ac01cd461208fd65995 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 00:17:04 +0300
+Subject: [PATCH] dt-bindings: net: require the complete CS7542 interrupt list
+
+All fourteen lines are wired on the SoC. Describe them regardless
+of which subset the driver currently requests.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/net/cortina,cs7542-ethernet.yaml     | 15 ---------------
+ 1 file changed, 15 deletions(-)
+
+--- a/Documentation/devicetree/bindings/net/cortina,cs7542-ethernet.yaml
++++ b/Documentation/devicetree/bindings/net/cortina,cs7542-ethernet.yaml
+@@ -43,7 +43,6 @@ properties:
+       - const: xram
+ 
+   interrupts:
+-    minItems: 3
+     items:
+       - description: GMAC0 CPU receive queue interrupt
+       - description: GMAC1 CPU receive queue interrupt
+@@ -61,7 +60,6 @@ properties:
+       - description: GMAC2 Wake-on-LAN interrupt
+ 
+   interrupt-names:
+-    minItems: 3
+     items:
+       - const: eth0
+       - const: eth1
+@@ -145,19 +143,6 @@ required:
+   - "#size-cells"
+   - cortina,global-syscon
+ 
+-# Earlier descriptions list only the three GMAC receive interrupts.
+-oneOf:
+-  - properties:
+-      interrupts:
+-        maxItems: 3
+-      interrupt-names:
+-        maxItems: 3
+-  - properties:
+-      interrupts:
+-        minItems: 14
+-      interrupt-names:
+-        minItems: 14
+-
+ additionalProperties: false
+ 
+ examples:

@@ -1,0 +1,85 @@
+From 5eef10c78792822939a309eb114c0665d9536e18 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 16:42:54 +0300
+Subject: [PATCH] net: cortina: account for completed frames on the shared TX
+ ring
+
+Validate the starting DMA cursor before using it. Start a newly
+opened queue only when the ring can accept another frame. Record
+software timestamps at submission and count packets on the
+last retired descriptor, including padding.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -229,6 +229,8 @@ struct cs_ne_tx_buf {
+ 	struct sk_buff *skb;
+ 	dma_addr_t dma;
+ 	u16 len;
++	u16 packet_len;
++	u8 port;
+ 	bool page;
+ };
+ 
+@@ -586,8 +588,10 @@ static int cs_ne_dma_init(struct cs_ne *
+ 	writel(0, ne->dma + DMA_LSO_TXQ_CONTROL(0));
+ 	writel((txq->desc_dma & ~0xf) | CS_NE_TX_DESC_ORDER,
+ 	       ne->dma + DMA_LSO_TXQ_BASE_DEPTH(0));
+-	txq->head = readl(ne->dma + DMA_LSO_TXQ_RPTR(0)) & DMA_PTR_MASK &
+-		    (CS_NE_TX_DESC_NUM - 1);
++	val = readl(ne->dma + DMA_LSO_TXQ_RPTR(0)) & DMA_PTR_MASK;
++	if (val >= CS_NE_TX_DESC_NUM)
++		return dev_err_probe(ne->dev, -EIO, "invalid initial TX pointer %#x\n", val);
++	txq->head = val;
+ 	txq->tail = txq->head;
+ 	writel(txq->head, ne->dma + DMA_LSO_TXQ_WPTR(0));
+ 
+@@ -1008,6 +1012,9 @@ static void cs_ne_tx_complete(struct cs_
+ 			buf->len = 0;
+ 		}
+ 		if (buf->skb) {
++			if (buf->packet_len)
++				dev_sw_netstats_tx_add(ne->ports[buf->port]->ndev, 1,
++						       buf->packet_len);
+ 			__skb_queue_tail(completed, buf->skb);
+ 			buf->skb = NULL;
+ 		}
+@@ -1501,17 +1508,20 @@ static netdev_tx_t cs_ne_start_xmit(stru
+ 	for (i = 0; i <= nfrags; i++) {
+ 		buf = &txq->bufs[head];
+ 		*buf = mapped[i];
+-		if (i == nfrags)
++		if (i == nfrags) {
+ 			buf->skb = skb;
++			buf->port = port->id;
++			buf->packet_len = total;
++		}
+ 		cs_ne_tx_desc(txq->desc + head * 8, port->id, buf->dma, buf->len,
+ 			      total, !i, i == nfrags);
+ 		head = (head + 1) & (CS_NE_TX_DESC_NUM - 1);
+ 	}
++	skb_tx_timestamp(skb);
+ 	dma_wmb();
+ 	WRITE_ONCE(txq->head, head);
+ 	writel(head, ne->dma + DMA_LSO_TXQ_WPTR(0));
+ 
+-	dev_sw_netstats_tx_add(ndev, 1, total);
+ 	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
+ 		cs_ne_tx_stop_all(ne);
+ 	cs_ne_tx_arm_timer(txq);
+@@ -1711,7 +1721,10 @@ static int cs_ne_open(struct net_device
+ 	ne->txq.stopping = false;
+ 	cs_ne_tx_arm_timer(&ne->txq);
+ 	/* A concurrent TX fault must be able to stop this queue permanently. */
+-	netif_start_queue(ndev);
++	if (cs_ne_tx_free(&ne->txq) >= CS_NE_TX_MAX_FRAGS + 2)
++		netif_start_queue(ndev);
++	else
++		netif_stop_queue(ndev);
+ 	spin_unlock_bh(&ne->txq.lock);
+ 	spin_lock_irqsave(&port->rx_irq_lock, flags);
+ 	ni_wr(ne, NI_CPUXRAM_RXPKT_INTENABLE(port->id), 0);

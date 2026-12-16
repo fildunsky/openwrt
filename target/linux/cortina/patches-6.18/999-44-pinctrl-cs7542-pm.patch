@@ -1,0 +1,87 @@
+From 13fa44ed6e31a04c9be2f19071ee8107c02db8d3 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 12:53:32 +0300
+Subject: [PATCH] pinctrl: cs7542: handle sleep states and a missing syscon
+
+Use the pinctrl core to switch the controller's own hogs on
+suspend and resume. Get a reference to the parent for the
+syscon lookup and reject devices without a parent node.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pinctrl/pinctrl-cs7542.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+--- a/drivers/pinctrl/pinctrl-cs7542.c
++++ b/drivers/pinctrl/pinctrl-cs7542.c
+@@ -7,6 +7,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+ 
+@@ -14,6 +15,7 @@
+ #include <linux/pinctrl/pinctrl.h>
+ #include <linux/pinctrl/pinmux.h>
+ 
++#include "core.h"
+ #include "pinctrl-utils.h"
+ 
+ #define CS7542_GPIO_MUX		0x1c
+@@ -141,16 +143,20 @@ static const struct pinmux_ops cs7542_pi
+ static int cs7542_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	struct device_node *parent __free(device_node) = of_get_parent(dev->of_node);
+ 	struct cs7542_pinctrl *pctl;
+ 	struct pinctrl_dev *pctldev;
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (!parent)
++		return dev_err_probe(dev, -ENODEV, "missing syscon parent\n");
++
+ 	pctl = devm_kzalloc(dev, sizeof(*pctl), GFP_KERNEL);
+ 	if (!pctl)
+ 		return -ENOMEM;
+ 
+-	pctl->map = syscon_node_to_regmap(dev->of_node->parent);
++	pctl->map = syscon_node_to_regmap(parent);
+ 	if (IS_ERR(pctl->map))
+ 		return dev_err_probe(dev, PTR_ERR(pctl->map), "cannot get global regmap\n");
+ 
+@@ -173,9 +179,24 @@ static int cs7542_pinctrl_probe(struct p
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "cannot register pin controller\n");
+ 
++	platform_set_drvdata(pdev, pctldev);
++
+ 	return pinctrl_enable(pctldev);
+ }
+ 
++static int cs7542_pinctrl_suspend(struct device *dev)
++{
++	return pinctrl_force_sleep(dev_get_drvdata(dev));
++}
++
++static int cs7542_pinctrl_resume(struct device *dev)
++{
++	return pinctrl_force_default(dev_get_drvdata(dev));
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(cs7542_pinctrl_pm_ops, cs7542_pinctrl_suspend,
++				cs7542_pinctrl_resume);
++
+ static const struct of_device_id cs7542_pinctrl_match[] = {
+ 	{ .compatible = "cortina,cs7542-pinctrl" },
+ 	{ }
+@@ -187,6 +208,7 @@ static struct platform_driver cs7542_pin
+ 	.driver = {
+ 		.name = "cs7542-pinctrl",
+ 		.of_match_table = cs7542_pinctrl_match,
++		.pm = pm_sleep_ptr(&cs7542_pinctrl_pm_ops),
+ 	},
+ };
+ module_platform_driver(cs7542_pinctrl_driver);

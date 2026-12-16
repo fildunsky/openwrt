@@ -1,0 +1,105 @@
+From 2c12928079fe7d6774f62f645519567f71fd8cbd Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 15:36:43 +0300
+Subject: [PATCH] PCI: cs7542: check host windows before programming the
+ wrapper
+
+Require sufficient DBI, configuration and application resources.
+The wrapper has a 32-bit DBI limit. Check inbound ranges as well
+as outbound windows for a conflict with the MSI bus address.
+Require an enabled INTx controller.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 49 ++++++++++++++++--------
+ 1 file changed, 32 insertions(+), 17 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -487,8 +487,8 @@ static int cortina_pcie_init_irq_domain(
+ 	struct device_node *intc __free(device_node) =
+ 		of_get_child_by_name(dev->of_node, "interrupt-controller");
+ 
+-	if (!intc)
+-		return dev_err_probe(dev, -ENODEV, "no interrupt-controller child\n");
++	if (!of_device_is_available(intc))
++		return dev_err_probe(dev, -ENODEV, "no available interrupt-controller\n");
+ 
+ 	info.fwnode = of_fwnode_handle(intc);
+ 	domain = irq_domain_instantiate(&info);
+@@ -776,10 +776,23 @@ static void cortina_pcie_host_post_init(
+ 	}
+ }
+ 
++static bool cortina_pcie_msi_overlap(struct list_head *ranges, u64 addr)
++{
++	struct resource_entry *win;
++
++	resource_list_for_each_entry(win, ranges) {
++		if (resource_type(win->res) == IORESOURCE_MEM &&
++		    addr >= win->res->start - win->offset &&
++		    addr <= win->res->end - win->offset)
++			return true;
++	}
++
++	return false;
++}
++
+ static int cortina_pcie_msi_init(struct dw_pcie_rp *pp)
+ {
+ 	struct cortina_pcie *cp = to_cortina_pcie(to_dw_pcie_from_pp(pp));
+-	struct resource_entry *win;
+ 	u64 msi_addr = APP_MSI_BUS_BASE + cp->index * APP_PORT_STRIDE;
+ 	bool setup_receiver = !cp->link->msi_cap;
+ 	unsigned long flags;
+@@ -790,13 +803,9 @@ static int cortina_pcie_msi_init(struct
+ 	 * iMSI-RX matches the PCI bus address before AXI translation. Keep the
+ 	 * vendor-reserved bus token; it is not a CPU/DMA destination address.
+ 	 */
+-	resource_list_for_each_entry(win, &pp->bridge->windows) {
+-		if (resource_type(win->res) == IORESOURCE_MEM &&
+-		    msi_addr >= win->res->start - win->offset &&
+-		    msi_addr <= win->res->end - win->offset)
+-			return dev_err_probe(cp->pci.dev, -EINVAL,
+-					     "MSI token overlaps a PCI memory window\n");
+-	}
++	if (cortina_pcie_msi_overlap(&pp->bridge->windows, msi_addr) ||
++	    cortina_pcie_msi_overlap(&pp->bridge->dma_ranges, msi_addr))
++		return dev_err_probe(cp->pci.dev, -EINVAL, "MSI token overlaps a PCI window\n");
+ 
+ 	/* The capability is hidden once per physical link, before enumeration. */
+ 	if (setup_receiver)
+@@ -1156,20 +1165,26 @@ static int cortina_pcie_probe(struct pla
+ 	pci->dev = dev;
+ 	pci->ops = &cortina_dw_pcie_ops;
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dbi");
+-	if (!res)
+-		return -EINVAL;
+-
++	if (!res || resource_size(res) < APP_CFG_WINDOW_LEN ||
++	    res->start > U32_MAX - (APP_CFG_WINDOW_LEN - 1))
++		return dev_err_probe(dev, -EINVAL, "invalid DBI window\n");
+ 	cp->dbi_phys = res->start;
+-	cp->app = devm_platform_ioremap_resource_byname(pdev, "app");
+-	if (IS_ERR(cp->app))
+-		return PTR_ERR(cp->app);
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "config");
++	if (!res || resource_size(res) < PCI_CFG_SPACE_EXP_SIZE)
++		return dev_err_probe(dev, -EINVAL, "invalid config window\n");
+ 
+ 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "app");
+-	if (res->start < APP_PHYS_BASE ||
++	if (!res || resource_size(res) < APP_CFG_END + sizeof(u32) ||
++	    res->start < APP_PHYS_BASE ||
+ 	    (res->start - APP_PHYS_BASE) % APP_PORT_STRIDE ||
+ 	    (res->start - APP_PHYS_BASE) / APP_PORT_STRIDE >= 3)
+ 		return -EINVAL;
+ 
++	cp->app = devm_ioremap_resource(dev, res);
++	if (IS_ERR(cp->app))
++		return PTR_ERR(cp->app);
++
+ 	cp->index = (res->start - APP_PHYS_BASE) / APP_PORT_STRIDE;
+ 	mutex_init(&cp->reset_lock);
+ 	raw_spin_lock_init(&cp->lock);

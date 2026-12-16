@@ -1,0 +1,25 @@
+From 3674851dd77a001f17cca2ddd6fd3a7c05382ccd Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 06:04:47 +0300
+Subject: [PATCH] PCI: cs7542: use the supplier readiness helper
+
+Hold the supplier device lock across the readiness check and
+managed link creation. Keep deferring probe while the SerDes
+driver is being removed.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -137,7 +137,7 @@ static int cortina_pcie_link_serdes(stru
+ 	 * check the supplier state. Probe already holds the host lock.
+ 	 */
+ 	if (device_trylock(&serdes->dev)) {
+-		if (serdes->dev.links.status == DL_DEV_DRIVER_BOUND &&
++		if (device_link_supplier_ready(&serdes->dev) &&
+ 		    device_link_add(dev, &serdes->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+ 			ret = 0;
+ 		device_unlock(&serdes->dev);

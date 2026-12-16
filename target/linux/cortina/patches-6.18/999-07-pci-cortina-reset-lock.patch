@@ -1,0 +1,54 @@
+From 0d81f340794795c6d341bfdaf40148df723dd3e5 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 01:32:39 +0300
+Subject: [PATCH] PCI: cortina: separate DBI blocking from reset unwind
+
+Keep the guard in a separate helper. Both paths release the
+lock before the controller reset or its error handling, without
+jumping across a scope-based cleanup.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 24 ++++++++++++++++--------
+ 1 file changed, 16 insertions(+), 8 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -583,6 +583,18 @@ static void cortina_pcie_enable_msi_rece
+ 	dw_pcie_remove_capability(pci, PCI_CAP_ID_MSIX);
+ }
+ 
++static int cortina_pcie_block_dbi(struct cortina_pcie *cp)
++{
++	guard(raw_spinlock_irqsave)(&cp->lock);
++
++	cp->dbi_blocked = true;
++	if (cortina_pcie_link_active(cp))
++		return 0;
++
++	cp->physical_link_lost = true;
++	return -ENOLINK;
++}
++
+ /*
+  * A standard hot reset can leave the CS7542 DBI aperture inaccessible
+  * until the controller is reset, even after APP reports Link Active.
+@@ -627,14 +639,10 @@ static int cortina_pcie_reset_root_port(
+ 	disable_irq(cp->irq);
+ 	/* Drain in-flight PCI config access before resetting the DBI aperture. */
+ 	saved_ops = pci_bus_set_ops(root->bus, &cortina_reset_pci_ops);
+-	scoped_guard(raw_spinlock_irqsave, &cp->lock) {
+-		cp->dbi_blocked = true;
+-		if (!cortina_pcie_link_active(cp)) {
+-			cp->physical_link_lost = true;
+-			ret = -ENOLINK;
+-			goto finish;
+-		}
+-	}
++	ret = cortina_pcie_block_dbi(cp);
++	if (ret)
++		goto finish;
++
+ 	control = readw(pci->dbi_base + PCI_BRIDGE_CONTROL);
+ 	writew(control | PCI_BRIDGE_CTL_BUS_RESET,
+ 	       pci->dbi_base + PCI_BRIDGE_CONTROL);

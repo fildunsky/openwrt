@@ -1,0 +1,102 @@
+From a1f2b6b88055b8bb87e331d15ee4c7c5fbdd6d7d Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 00:17:02 +0300
+Subject: [PATCH] PCI: cortina: share configuration access checks
+
+Keep the read and write policies identical and distinguish private
+DesignWare registers from the limited RC configuration window.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/pci/controller/dwc/pcie-cs7542.c | 45 ++++++++++++++++++------
+ 1 file changed, 35 insertions(+), 10 deletions(-)
+
+--- a/drivers/pci/controller/dwc/pcie-cs7542.c
++++ b/drivers/pci/controller/dwc/pcie-cs7542.c
+@@ -468,6 +468,18 @@ static int cortina_pcie_init_irq_domain(
+ 	return 0;
+ }
+ 
++static bool cortina_pcie_valid_access(int where, int size)
++{
++	if (where < 0)
++		return false;
++
++	/* Only naturally aligned byte, halfword and word accesses are valid. */
++	if (size != 1 && size != 2 && size != 4)
++		return false;
++
++	return IS_ALIGNED(where, size);
++}
++
+ static int cortina_pcie_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
+ 				    int where, int size, u32 *val)
+ {
+@@ -479,8 +491,7 @@ static int cortina_pcie_rd_own_conf(stru
+ 	PCI_SET_ERROR_RESPONSE(val);
+ 	if (devfn != PCI_DEVFN(0, 0))
+ 		return PCIBIOS_DEVICE_NOT_FOUND;
+-	if (where < 0 || (size != 1 && size != 2 && size != 4) ||
+-	    (where & (size - 1)))
++	if (!cortina_pcie_valid_access(where, size))
+ 		return PCIBIOS_BAD_REGISTER_NUMBER;
+ 	raw_spin_lock_irqsave(&cp->lock, flags);
+ 	if (cp->link_lost || cp->resetting) {
+@@ -505,8 +516,7 @@ static int cortina_pcie_wr_own_conf(stru
+ 
+ 	if (devfn != PCI_DEVFN(0, 0))
+ 		return PCIBIOS_DEVICE_NOT_FOUND;
+-	if (where < 0 || (size != 1 && size != 2 && size != 4) ||
+-	    (where & (size - 1)))
++	if (!cortina_pcie_valid_access(where, size))
+ 		return PCIBIOS_BAD_REGISTER_NUMBER;
+ 	raw_spin_lock_irqsave(&cp->lock, flags);
+ 	if (cp->link_lost || cp->resetting)
+@@ -814,6 +824,25 @@ static const struct dw_pcie_host_ops cor
+  * physical link loss itself. The latch is a conservative no-retrain
+  * policy, not evidence that the RC requires a live downstream link.
+  */
++static bool cortina_pcie_dbi_accessible(struct dw_pcie *pci, void __iomem *base,
++					u32 reg, size_t size)
++{
++	struct cortina_pcie *cp = to_cortina_pcie(pci);
++
++	lockdep_assert_held(&cp->lock);
++	if (cp->link_lost || cp->dbi_blocked)
++		return false;
++
++	/* Only the standard configuration window has the 512-byte limit. */
++	if (base != pci->dbi_base || reg >= DWC_PRIVATE_REG_BASE)
++		return true;
++
++	if (reg >= RC_CFG_LIMIT)
++		return false;
++
++	return size <= RC_CFG_LIMIT - reg;
++}
++
+ static u32 cortina_pcie_read_dbi(struct dw_pcie *pci, void __iomem *base,
+ 				 u32 reg, size_t size)
+ {
+@@ -823,9 +852,7 @@ static u32 cortina_pcie_read_dbi(struct
+ 
+ 	/* Zero also makes the iATU enable poll fail after link loss. */
+ 	raw_spin_lock_irqsave(&cp->lock, flags);
+-	if (!cp->link_lost && !cp->dbi_blocked &&
+-	    !(base == pci->dbi_base && reg < DWC_PRIVATE_REG_BASE &&
+-	      reg + size > RC_CFG_LIMIT))
++	if (cortina_pcie_dbi_accessible(pci, base, reg, size))
+ 		dw_pcie_read(base + reg, size, &value);
+ 	raw_spin_unlock_irqrestore(&cp->lock, flags);
+ 	return value;
+@@ -838,9 +865,7 @@ static void cortina_pcie_write_dbi(struc
+ 	unsigned long flags;
+ 
+ 	raw_spin_lock_irqsave(&cp->lock, flags);
+-	if (!cp->link_lost && !cp->dbi_blocked &&
+-	    !(base == pci->dbi_base && reg < DWC_PRIVATE_REG_BASE &&
+-	      reg + size > RC_CFG_LIMIT))
++	if (cortina_pcie_dbi_accessible(pci, base, reg, size))
+ 		dw_pcie_write(base + reg, size, value);
+ 	raw_spin_unlock_irqrestore(&cp->lock, flags);
+ }

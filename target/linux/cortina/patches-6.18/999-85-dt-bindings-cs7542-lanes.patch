@@ -1,0 +1,101 @@
+From ef8ced8274253871346c2ac3df91705fc3f9d1cb Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 04:45:49 +0300
+Subject: [PATCH] dt-bindings: PCI: cs7542: specify lane, windows and INTx
+ routing
+
+Describe the single lane, per-port MSI reservation and fixed
+PCI interrupt mapping. Allow nonzero bus numbers for devfn zero.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/pci/cortina,cs7542-pcie.yaml     | 53 +++++++++++++++++--
+ 1 file changed, 49 insertions(+), 4 deletions(-)
+
+--- a/Documentation/devicetree/bindings/pci/cortina,cs7542-pcie.yaml
++++ b/Documentation/devicetree/bindings/pci/cortina,cs7542-pcie.yaml
+@@ -24,9 +24,11 @@ properties:
+ 
+   reg:
+     items:
+-      - description: DBI registers including the viewport iATU
+-      - description: Downstream configuration window
+-      - description: Application wrapper registers
++      - description: DBI registers including the viewport iATU, at least 4 KiB
++      - description: Single 4 KiB downstream configuration window, without ECAM
++      - description:
++          Application wrapper at 0xf00a0000, 0xf00a0400 or 0xf00a0800 for
++          port 0, 1 or 2 respectively, covering offsets 0 through 0x87.
+ 
+   reg-names:
+     items:
+@@ -62,6 +64,37 @@ properties:
+       controller, preserving the PCI interrupt pin number.
+     minItems: 4
+     maxItems: 4
++    uniqueItems: true
++    items:
++      oneOf:
++        - items:
++            - const: 0
++            - const: 0
++            - const: 0
++            - const: 1
++            - description: Local interrupt controller
++            - const: 1
++        - items:
++            - const: 0
++            - const: 0
++            - const: 0
++            - const: 2
++            - description: Local interrupt controller
++            - const: 2
++        - items:
++            - const: 0
++            - const: 0
++            - const: 0
++            - const: 3
++            - description: Local interrupt controller
++            - const: 3
++        - items:
++            - const: 0
++            - const: 0
++            - const: 0
++            - const: 4
++            - description: Local interrupt controller
++            - const: 4
+ 
+   resets:
+     maxItems: 1
+@@ -69,7 +102,15 @@ properties:
+   reset-names:
+     maxItems: 1
+ 
++  ranges:
++    description:
++      PCI memory windows must exclude the MSI target address 0xf00a00c0
++      plus 0x400 times the port number. The same restriction applies to
++      the inbound PCI addresses in dma-ranges.
++
+   phys:
++    description:
++      The CS7542 SerDes lane with the same index as this port (0 to 2).
+     maxItems: 1
+ 
+   phy-names:
+@@ -110,10 +151,14 @@ $defs:
+       The single Root Port of this controller. Endpoint PERST# belongs to
+       this port, rather than the host bridge.
+     properties:
++      num-lanes:
++        const: 1
++
+       reg:
+         items:
+           - items:
+-              - const: 0
++              - multipleOf: 0x10000
++                maximum: 0xff0000
+               - const: 0
+               - const: 0
+               - const: 0

@@ -1,0 +1,120 @@
+From e8dbd44ce025ffdf2f935dd8992eb5279322b524 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 21:18:45 +0300
+Subject: [PATCH] irqchip/cs75xx: preserve the OF parent mapping on failure
+
+Map the parent only during final IRQ domain initialization.
+The mapping may already belong to another user, even without
+an action. Leave the static mapping in place on failure and
+release the MMIO region. Claim only valid pending sources.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/irqchip/irq-cs75xx.c | 52 ++++++++++++++----------------------
+ 1 file changed, 20 insertions(+), 32 deletions(-)
+
+--- a/drivers/irqchip/irq-cs75xx.c
++++ b/drivers/irqchip/irq-cs75xx.c
+@@ -36,22 +36,19 @@ static irqreturn_t cs75xx_intc_handler(i
+ 
+ 	scoped_guard(raw_spinlock, &gc->lock)
+ 		pending = readl(gc->reg_base + CS75XX_INTC_STATUS) & gc->mask_cache;
++
++	pending &= GENMASK(CS75XX_INTC_NR_IRQS - 1, 0);
+ 	for_each_set_bit(hwirq, &pending, CS75XX_INTC_NR_IRQS)
+ 		generic_handle_domain_irq(domain, hwirq);
+ 
+ 	return IRQ_RETVAL(pending);
+ }
+ 
+-struct cs75xx_intc_setup {
+-	void __iomem	*base;
+-	unsigned int	parent_irq;
+-};
+-
+ static int __init cs75xx_intc_chip_init(struct irq_chip_generic *gc)
+ {
+-	const struct cs75xx_intc_setup *setup = gc->domain->init_data;
++	void __iomem **base = gc->domain->init_data;
+ 
+-	gc->reg_base = setup->base;
++	gc->reg_base = *base;
+ 	gc->chip_types[0].regs.mask = CS75XX_INTC_ENABLE;
+ 	gc->chip_types[0].chip.irq_mask = irq_gc_mask_clr_bit;
+ 	gc->chip_types[0].chip.irq_unmask = irq_gc_mask_set_bit;
+@@ -60,16 +57,24 @@ static int __init cs75xx_intc_chip_init(
+ 
+ static int __init cs75xx_intc_domain_init(struct irq_domain *domain)
+ {
+-	const struct cs75xx_intc_setup *setup = domain->init_data;
++	struct device_node *np = irq_domain_get_of_node(domain);
++	unsigned int parent_irq;
++
++	/* The static parent mapping can be shared with another OF user. */
++	parent_irq = irq_of_parse_and_map(np, 0);
++	if (!parent_irq) {
++		pr_err("%pOF: unable to map parent interrupt\n", np);
++		return -EINVAL;
++	}
+ 
+ 	/* Keep the cascade available to children using IRQF_NO_SUSPEND. */
+-	return request_irq(setup->parent_irq, cs75xx_intc_handler,
++	return request_irq(parent_irq, cs75xx_intc_handler,
+ 			   IRQF_NO_THREAD | IRQF_NO_SUSPEND, "cs75xx-intc", domain);
+ }
+ 
+ static int __init cs75xx_intc_init(struct device_node *np, struct device_node *parent)
+ {
+-	struct cs75xx_intc_setup setup;
++	void __iomem *base;
+ 	struct irq_domain_chip_generic_info gc_info = {
+ 		.name			= "cs75xx-intc",
+ 		.handler		= handle_level_irq,
+@@ -87,12 +92,11 @@ static int __init cs75xx_intc_init(struc
+ 		.ops			= &irq_generic_chip_ops,
+ 		.dgc_info		= &gc_info,
+ 		.init			= cs75xx_intc_domain_init,
+-		.init_data		= &setup,
++		.init_data		= &base,
+ 	};
+ 	struct irq_domain *domain;
+ 	struct resource res;
+-	int ret, parent_irq;
+-	void __iomem *base;
++	int ret;
+ 
+ 	ret = of_address_to_resource(np, 0, &res);
+ 	if (ret)
+@@ -107,29 +111,13 @@ static int __init cs75xx_intc_init(struc
+ 	/* Mask all sources before requesting the parent IRQ. */
+ 	writel(0, base + CS75XX_INTC_ENABLE);
+ 
+-	parent_irq = irq_of_parse_and_map(np, 0);
+-	if (!parent_irq) {
+-		pr_err("%pOF: unable to map parent interrupt\n", np);
+-		ret = -EINVAL;
+-		goto err_unmap;
+-	}
+-
+-	setup.base = base;
+-	setup.parent_irq = parent_irq;
+ 	domain = irq_domain_instantiate(&info);
+-	if (IS_ERR(domain)) {
+-		ret = PTR_ERR(domain);
+-		goto err_dispose;
+-	}
+-
+-	return 0;
++	if (!IS_ERR(domain))
++		return 0;
+ 
+-err_dispose:
+-	irq_dispose_mapping(parent_irq);
+-err_unmap:
+ 	iounmap(base);
+ 	release_mem_region(res.start, resource_size(&res));
+-	return ret;
++	return PTR_ERR(domain);
+ }
+ 
+ IRQCHIP_DECLARE(cs7542_intc, "cortina,cs7542-intc", cs75xx_intc_init);

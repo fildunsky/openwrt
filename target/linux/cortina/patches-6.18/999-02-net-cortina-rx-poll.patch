@@ -1,0 +1,109 @@
+From 1115cb04c27b8f5c077afeac61b65bb6bce2e974 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 00:17:07 +0300
+Subject: [PATCH] net: cortina: check DMA settling once per RX snapshot
+
+Preserve the ownership retry deadline. Avoid checking the clock for
+each packet and let the TX timer handle empty settling polls.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 43 +++++++++++++++++-------
+ 1 file changed, 30 insertions(+), 13 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -1248,10 +1248,23 @@ static void cs_ne_rx_rearm(struct cs_ne_
+ 		ni_wr(ne, NI_CPUXRAM_RXPKT_INTENABLE(port->id), 1);
+ }
+ 
++static bool cs_ne_rx_settled(struct cs_ne_port *port, u32 wr)
++{
++	/* A new snapshot needs its own settling interval before DMA is visible. */
++	if (!port->rx_batch_due) {
++		port->rx_batch_end = wr;
++		port->rx_batch_due = ktime_add_us(ktime_get(), CS_NE_RX_SETTLE_US);
++		return false;
++	}
++
++	return !ktime_before(ktime_get(), port->rx_batch_due);
++}
++
+ static int cs_ne_rx_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct cs_ne_port *port = container_of(napi, struct cs_ne_port, napi);
+ 	ktime_t retry_at = 0;
++	bool settled = false;
+ 	bool fault;
+ 	struct cs_ne *ne = port->ne;
+ 	u32 wr, rd, next = 0, w1, units, seq;
+@@ -1259,31 +1272,31 @@ static int cs_ne_rx_poll(struct napi_str
+ 	LIST_HEAD(recycled);
+ 	int done = 0;
+ 
+-	cs_ne_tx_reap(ne);
+-	if (!budget)
++	if (!budget) {
++		cs_ne_tx_reap(ne);
+ 		return 0;
++	}
+ 
+ 	seq = cs_ne_rx_poll_begin(port);
+ 	rd = port->rd;
+ 	wr = port->rx_batch_due ? port->rx_batch_end : cs_ne_rx_wr(port);
+ 	fault = !cs_ne_rx_in_ring(port, rd) || !cs_ne_rx_in_ring(port, wr);
+-	while (!fault && !READ_ONCE(port->rx_fault) && rd != wr && done < budget) {
+-		/* The producer can advance before DMA reaches DDR. Wait once
+-		 * for the whole snapshot. Later arrivals get their own deadline.
+-		 */
+-		if (!port->rx_batch_due) {
+-			port->rx_batch_end = wr;
+-			port->rx_batch_due = ktime_add_us(ktime_get(), CS_NE_RX_SETTLE_US);
+-		}
+-		if (ktime_before(ktime_get(), port->rx_batch_due)) {
+-			retry_at = port->rx_batch_due;
++	while (rd != wr && done < budget) {
++		if (fault || READ_ONCE(port->rx_fault))
+ 			break;
++
++		/* Monotonic time cannot move back within a settled snapshot. */
++		if (!settled) {
++			if (!cs_ne_rx_settled(port, wr)) {
++				retry_at = port->rx_batch_due;
++				break;
++			}
++			settled = true;
+ 		}
+ 
+ 		desc = ne->xram + rd * 8;
+ 		w1 = readl(desc + 4);
+ 		if (w1 & XR_OWNERSHIP) {
+-			port->rx_batch_due = 0;
+ 			if (port->rx_owned_polls < CS_NE_RX_OWN_POLLS) {
+ 				port->rx_owned_polls++;
+ 				retry_at = ktime_add_us(ktime_get(), CS_NE_RX_SETTLE_US);
+@@ -1294,6 +1307,8 @@ static int cs_ne_rx_poll(struct napi_str
+ 				}
+ 				retry_at = ktime_add_ms(ktime_get(), 1);
+ 			}
++			/* Retry this snapshot without starting a second delay. */
++			port->rx_batch_due = retry_at;
+ 			break;
+ 		}
+ 		port->rx_owned_polls = 0;
+@@ -1315,6 +1330,7 @@ static int cs_ne_rx_poll(struct napi_str
+ 		done++;
+ 
+ 		if (rd == wr) {
++			settled = false;
+ 			port->rx_batch_due = 0;
+ 			if (done < budget) {
+ 				wr = cs_ne_rx_wr(port);
+@@ -1338,6 +1354,7 @@ static int cs_ne_rx_poll(struct napi_str
+ 	if (done) {
+ 		ni_wr(ne, NI_CPUXRAM_CPU_CFG_RX(port->id), rd);
+ 		port->rd = rd;
++		cs_ne_tx_reap(ne);
+ 	}
+ 	if (done < budget) {
+ 		/* ndo_stop waits for the IRQ rearm after releasing NAPI ownership. */

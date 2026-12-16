@@ -1,0 +1,47 @@
+From e1ac22ee0607010e0cc808414159ada53570e976 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 05:35:22 +0300
+Subject: [PATCH] net: cortina: require a dedicated QM region and a valid RGMII
+ link
+
+Reject a reserved region that a DMA allocator can hand out.
+Check the interface type for fixed links too, and skip setup
+of fixed links disabled in firmware.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -493,6 +493,10 @@ static int cs_ne_check_reserved_memory(s
+ 	if (!rmem || !of_property_read_bool(np, "no-map"))
+ 		return dev_err_probe(ne->dev, -EINVAL, "QM requires unmapped memory\n");
+ 
++	if (of_device_is_compatible(np, "shared-dma-pool") ||
++	    of_property_present(np, "reusable"))
++		return dev_err_probe(ne->dev, -EINVAL, "QM requires dedicated memory\n");
++
+ 	/* Only the 512 MiB DDR layout is currently verified on CS7542. */
+ 	if (rmem->base != 0x1c000000 || rmem->size != SZ_64M)
+ 		return dev_err_probe(ne->dev, -EINVAL, "unsupported QM DDR reservation\n");
+@@ -1619,7 +1623,8 @@ static int cs_ne_link_caps(struct cs_ne_
+ 		return fixed || of_property_present(np, "fixed-link") ? -EINVAL : 0;
+ 
+ 	if (fixed) {
+-		if (of_property_read_u32(fixed, "speed", &speed))
++		if (!of_device_is_available(fixed) ||
++		    of_property_read_u32(fixed, "speed", &speed))
+ 			return -EINVAL;
+ 		full = of_property_read_bool(fixed, "full-duplex");
+ 		pause = of_property_read_bool(fixed, "pause");
+@@ -1980,6 +1985,8 @@ static int cs_ne_probe_port(struct cs_ne
+ 	ret = of_get_phy_mode(np, &port->interface);
+ 	if (ret)
+ 		return ret;
++	if (!phy_interface_mode_is_rgmii(port->interface))
++		return dev_err_probe(dev, -EINVAL, "%pOF: expected RGMII\n", np);
+ 	ret = cs_ne_link_caps(port, np);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "%pOF: unsupported RGMII link\n", np);

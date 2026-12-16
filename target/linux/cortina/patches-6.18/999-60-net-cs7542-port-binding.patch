@@ -1,0 +1,110 @@
+From f990fb9105b34b8c61cd12f8f90e136da3c7a6c5 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 16:45:22 +0300
+Subject: [PATCH] dt-bindings: net: cortina: describe usable CS7542 links
+
+Match each port number to its unit address. Require an enabled
+port on a running engine and one link source per active port.
+Describe the supported RGMII modes and fixed link speeds. Leave
+disabled ports available as placeholders for board files.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ .../bindings/net/cortina,cs7542-ethernet.yaml | 77 ++++++++++++++++++-
+ 1 file changed, 74 insertions(+), 3 deletions(-)
+
+--- a/Documentation/devicetree/bindings/net/cortina,cs7542-ethernet.yaml
++++ b/Documentation/devicetree/bindings/net/cortina,cs7542-ethernet.yaml
+@@ -113,8 +113,26 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/phandle
+     description: Global syscon for the network interrupt enable register.
+ 
+-patternProperties:
+-  "^ethernet-port@[0-2]$":
++  ethernet-port@0:
++    $ref: "#/$defs/port"
++    properties:
++      reg:
++        const: 0
++
++  ethernet-port@1:
++    $ref: "#/$defs/port"
++    properties:
++      reg:
++        const: 1
++
++  ethernet-port@2:
++    $ref: "#/$defs/port"
++    properties:
++      reg:
++        const: 2
++
++$defs:
++  port:
+     type: object
+     $ref: ethernet-controller.yaml#
+     unevaluatedProperties: false
+@@ -126,9 +144,62 @@ patternProperties:
+       phy-mode:
+         enum: [rgmii, rgmii-id, rgmii-rxid, rgmii-txid]
+ 
++      managed:
++        const: auto
++
++      max-speed:
++        enum: [10, 100, 1000]
++
++      fixed-link:
++        type: object
++        properties:
++          speed:
++            enum: [10, 100, 1000]
++        if:
++          properties:
++            speed:
++              const: 1000
++        then:
++          required:
++            - full-duplex
++
+     required:
+       - reg
+-      - phy-mode
++
++    if:
++      properties:
++        status:
++          const: okay
++    then:
++      required:
++        - phy-mode
++      oneOf:
++        - required: [phy-handle]
++        - required: [fixed-link]
++
++  available-port:
++    properties:
++      status:
++        const: okay
++
++if:
++  properties:
++    status:
++      const: okay
++then:
++  anyOf:
++    - required: [ethernet-port@0]
++      properties:
++        ethernet-port@0:
++          $ref: "#/$defs/available-port"
++    - required: [ethernet-port@1]
++      properties:
++        ethernet-port@1:
++          $ref: "#/$defs/available-port"
++    - required: [ethernet-port@2]
++      properties:
++        ethernet-port@2:
++          $ref: "#/$defs/available-port"
+ 
+ required:
+   - compatible

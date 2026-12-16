@@ -1,0 +1,41 @@
+From 84ee510b8836d2a104cc95f61dd49f002ee8c18b Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 19:14:50 +0300
+Subject: [PATCH] mtd: rawnand: cs7542: validate selected ECC against the flash
+
+Choose Hamming when software ECC is requested without an algorithm.
+Compare the final correction capability with the chip requirements.
+Select combined page I/O explicitly when ECC is disabled.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/cs752x_nand.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+--- a/drivers/mtd/nand/raw/cs752x_nand.c
++++ b/drivers/mtd/nand/raw/cs752x_nand.c
+@@ -725,7 +725,13 @@ static int cs752x_nand_attach_chip(struc
+ 
+ 	switch (chip->ecc.engine_type) {
+ 	case NAND_ECC_ENGINE_TYPE_NONE:
++		chip->ecc.read_page = nand_monolithic_read_page_raw;
++		chip->ecc.write_page = nand_monolithic_write_page_raw;
++		fallthrough;
+ 	case NAND_ECC_ENGINE_TYPE_SOFT:
++		if (chip->ecc.engine_type == NAND_ECC_ENGINE_TYPE_SOFT &&
++		    chip->ecc.algo == NAND_ECC_ALGO_UNKNOWN)
++			chip->ecc.algo = NAND_ECC_ALGO_HAMMING;
+ 		ret = check_flash_ctrl_status(h);
+ 		if (ret)
+ 			return ret;
+@@ -914,6 +920,10 @@ static int cs752x_nand_probe(struct plat
+ 		return dev_err_probe(dev, err, "NAND scan failed\n");
+ 
+ 	h->scanned = true;
++	if (chip->ecc.engine_type != NAND_ECC_ENGINE_TYPE_NONE &&
++	    !nand_ecc_is_strong_enough(&chip->base))
++		return dev_err_probe(dev, -EINVAL, "insufficient NAND ECC strength\n");
++
+ 	mtd->_get_device = cs752x_nand_mtd_get;
+ 	mtd->_put_device = cs752x_nand_mtd_put;
+ 	/* Register polling can sleep. Do not expose a panic-write path. */

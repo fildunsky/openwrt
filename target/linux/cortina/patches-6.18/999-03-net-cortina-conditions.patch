@@ -1,0 +1,103 @@
+From d4ab9ba07b2965dee1c0597df7e05fab8889a1f9 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 00:17:08 +0300
+Subject: [PATCH] net: cortina: explain TX layout and RX ownership constraints
+
+Check frame layout, timer state and buffer ownership separately
+so the reason for each fallback is visible.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 53 +++++++++++++++++-------
+ 1 file changed, 37 insertions(+), 16 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -485,7 +485,9 @@ static int cs_ne_check_reserved_memory(s
+ 	no_map = of_property_read_bool(np, "no-map");
+ 	of_node_put(np);
+ 	/* Only the 512 MiB DDR layout is currently verified on CS7542. */
+-	if (!rmem || !no_map || rmem->base != 0x1c000000 || rmem->size != SZ_64M)
++	if (!rmem || !no_map)
++		return dev_err_probe(ne->dev, -EINVAL, "QM requires unmapped memory\n");
++	if (rmem->base != 0x1c000000 || rmem->size != SZ_64M)
+ 		return dev_err_probe(ne->dev, -EINVAL, "unsupported QM DDR reservation\n");
+ 	return 0;
+ }
+@@ -846,8 +848,9 @@ static bool cs_ne_rx_claim(struct cs_ne_
+ 	guard(spinlock)(&ne->rx_pool[port->id].lock);
+ 	for (i = 0; i < count; i++) {
+ 		buf = bufs[i];
+-		if (!buf || buf->dma != dma[i] || buf->pool != port->id ||
+-		    buf->state != CS_NE_RX_HW)
++		if (!buf || buf->dma != dma[i])
++			return false;
++		if (buf->pool != port->id || buf->state != CS_NE_RX_HW)
+ 			return false;
+ 		for (j = 0; j < i; j++)
+ 			if (buf == bufs[j])
+@@ -1028,16 +1031,19 @@ static void cs_ne_tx_complete(struct cs_
+  */
+ static void cs_ne_tx_arm_timer(struct cs_ne_txq *txq)
+ {
+-	if (!txq->poll_stopping && !txq->fault && txq->tail != txq->head &&
+-	    (!hrtimer_is_queued(&txq->timer) || (!txq->stopping && txq->slow_poll))) {
+-		/* No active socket needs fast completion while all ports are down.
+-		 * Reopening shortens an already queued slow poll immediately.
+-		 */
+-		txq->slow_poll = txq->stopping;
+-		hrtimer_start(&txq->timer,
+-			      us_to_ktime(txq->slow_poll ? CS_NE_TX_STOP_TIMER_US :
+-					  CS_NE_TX_TIMER_US), HRTIMER_MODE_REL_SOFT);
+-	}
++	if (txq->poll_stopping || txq->fault)
++		return;
++	if (txq->tail == txq->head)
++		return;
++
++	/* Reopening must shorten a pending slow poll immediately. */
++	if (hrtimer_is_queued(&txq->timer) && (txq->stopping || !txq->slow_poll))
++		return;
++
++	txq->slow_poll = txq->stopping;
++	hrtimer_start(&txq->timer,
++		      us_to_ktime(txq->slow_poll ? CS_NE_TX_STOP_TIMER_US : CS_NE_TX_TIMER_US),
++		      HRTIMER_MODE_REL_SOFT);
+ }
+ 
+ static enum hrtimer_restart cs_ne_tx_timer(struct hrtimer *t)
+@@ -1427,6 +1433,23 @@ unmap:
+ 	return -EIO;
+ }
+ 
++static bool cs_ne_can_scatter(const struct sk_buff *skb)
++{
++	/* The descriptor chain only supports page fragments. */
++	if (!skb_is_nonlinear(skb) || skb_has_frag_list(skb))
++		return false;
++
++	/* All segments must fit in the reserved descriptor budget. */
++	if (skb_shinfo(skb)->nr_frags > CS_NE_TX_MAX_FRAGS)
++		return false;
++
++	/* Keep the Ethernet header together and pad short frames linearly. */
++	if (skb_headlen(skb) < ETH_HLEN)
++		return false;
++
++	return skb->len >= ETH_ZLEN;
++}
++
+ static netdev_tx_t cs_ne_start_xmit(struct sk_buff *skb, struct net_device *ndev)
+ {
+ 	struct cs_ne_port *port = netdev_priv(ndev);
+@@ -1442,9 +1465,7 @@ static netdev_tx_t cs_ne_start_xmit(stru
+ 		goto drop;
+ 
+ 	total = skb->len;
+-	if (skb_is_nonlinear(skb) && !skb_has_frag_list(skb) &&
+-	    skb_shinfo(skb)->nr_frags <= CS_NE_TX_MAX_FRAGS &&
+-	    skb_headlen(skb) >= ETH_HLEN && total >= ETH_ZLEN) {
++	if (cs_ne_can_scatter(skb)) {
+ 		nfrags = skb_shinfo(skb)->nr_frags;
+ 		head_len = skb_headlen(skb);
+ 	} else {

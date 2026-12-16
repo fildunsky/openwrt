@@ -1,0 +1,55 @@
+From 872bd4244d92d81a6d18c343c0b04d87bd86af1d Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 11:23:44 +0300
+Subject: [PATCH] serial: cortina: preserve pending flow control on TX stop
+
+Keep the transmit interrupt until the priority character can be
+sent. Clear it on final close so the next session starts clean.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/tty/serial/cortina-uart.c | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+
+--- a/drivers/tty/serial/cortina-uart.c
++++ b/drivers/tty/serial/cortina-uart.c
+@@ -120,7 +120,9 @@ static unsigned int cortina_uart_get_mct
+ 
+ static void cortina_uart_stop_tx(struct uart_port *port)
+ {
+-	cortina_uart_ie_update(port, CORTINA_UART_IRQ_TX_EMPTY, 0);
++	/* Software flow control must get through even on a stopped line. */
++	if (!port->x_char)
++		cortina_uart_ie_update(port, CORTINA_UART_IRQ_TX_EMPTY, 0);
+ }
+ 
+ static void cortina_uart_tx_chars(struct uart_port *port)
+@@ -128,18 +130,13 @@ static void cortina_uart_tx_chars(struct
+ 	unsigned int pending;
+ 	u8 ch;
+ 
+-	/* A priority byte still needs the IRQ if the FIFO is full. */
+-	if (port->x_char && (readl(port->membase + CORTINA_UART_INFO) &
+-			     CORTINA_UART_INFO_TX_FULL))
+-		return;
+-
+ 	pending = uart_port_tx(port, ch,
+ 			       !(readl(port->membase + CORTINA_UART_INFO) &
+ 				 CORTINA_UART_INFO_TX_FULL),
+ 			       writel(ch, port->membase + CORTINA_UART_TXDAT));
+ 
+ 	/* An x_char can restart TX while the normal queue is stopped. */
+-	if (pending && !port->x_char && uart_tx_stopped(port))
++	if (pending && uart_tx_stopped(port))
+ 		cortina_uart_stop_tx(port);
+ }
+ 
+@@ -282,6 +279,8 @@ static void cortina_uart_shutdown(struct
+ {
+ 	scoped_guard(uart_port_lock_irqsave, port) {
+ 		writel(0, port->membase + CORTINA_UART_IE);
++		if (!port->suspended)
++			port->x_char = 0;
+ 		/* Polling can still receive characters after the last TTY close. */
+ 		if (!IS_ENABLED(CONFIG_CONSOLE_POLL))
+ 			writel(readl(port->membase + CORTINA_UART_CFG) &

@@ -1,0 +1,129 @@
+From 6af9d7322471b7f5db58a332348af87bf9059efc Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Mon, 14 Dec 2026 18:07:46 +0300
+Subject: [PATCH] soc: cortina: finish pending random requests and validate
+ resets
+
+Wait for the previous read or reseed when the RNG is reselected.
+Reject reserved reset identifiers before accessing the controller.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/char/hw_random/cs75xx-trng.c | 23 ++++++++++++++++++-----
+ drivers/reset/reset-cs7542.c         | 18 ++++++++++++++++++
+ 2 files changed, 36 insertions(+), 5 deletions(-)
+
+--- a/drivers/char/hw_random/cs75xx-trng.c
++++ b/drivers/char/hw_random/cs75xx-trng.c
+@@ -38,6 +38,7 @@
+ #define GLOBAL_SCRATCH		0xc0
+ #define GLOBAL_SCRATCH_TRNG	BIT(5)
+ 
++#define TRNG_POLL_US		10
+ #define TRNG_TIMEOUT_US		10000
+ 
+ struct cs75xx_trng {
+@@ -53,8 +54,9 @@ static int cs75xx_trng_wait(struct cs75x
+ 	int ret;
+ 
+ 	ret = readl_poll_timeout(t->base + TRNG_IRQ_STAT, val,
+-				 val & TRNG_IRQ_DONE, 1, TRNG_TIMEOUT_US);
+-	writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
++				 val & TRNG_IRQ_DONE, TRNG_POLL_US, TRNG_TIMEOUT_US);
++	if (!ret)
++		writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
+ 	return ret;
+ }
+ 
+@@ -67,11 +69,21 @@ static int cs75xx_trng_init(struct hwrng
+ 				 GLOBAL_SCRATCH_TRNG, GLOBAL_SCRATCH_TRNG);
+ 	if (ret)
+ 		return ret;
++	/* Reselection can follow a read or a reseed which is still busy. */
++	if (t->pending) {
++		ret = cs75xx_trng_wait(t);
++		if (ret)
++			return ret;
++	}
++
+ 	writel(0, t->base + TRNG_IRQ_EN);
+ 	writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
+-	t->pending = false;
++	t->pending = true;
+ 	writel(TRNG_CTRL_RESEED, t->base + TRNG_CTRL);
+-	return cs75xx_trng_wait(t);
++	ret = cs75xx_trng_wait(t);
++	if (!ret)
++		t->pending = false;
++	return ret;
+ }
+ 
+ static int cs75xx_trng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
+@@ -98,12 +110,12 @@ static int cs75xx_trng_read(struct hwrng
+ 			writel(TRNG_IRQ_DONE, t->base + TRNG_IRQ_STAT);
+ 			ret = 0;
+ 		}
+-		t->pending = false;
+ 		if (ret) {
+ 			memzero_explicit(data, sizeof(data));
+ 			return done ? done : ret;
+ 		}
+ 
++		t->pending = false;
+ 		for (i = 0; i < TRNG_WORDS; i++)
+ 			data[i] = readl(t->base + TRNG_DATA + 4 * i);
+ 		memcpy((u8 *)buf + done, data, n);
+@@ -183,5 +195,6 @@ static struct platform_driver cs75xx_trn
+ };
+ module_platform_driver(cs75xx_trng_driver);
+ 
++MODULE_AUTHOR("Fil Dunsky <filipp.dunsky@gmail.com>");
+ MODULE_DESCRIPTION("Cortina CS75xx TRNG driver");
+ MODULE_LICENSE("GPL");
+--- a/drivers/reset/reset-cs7542.c
++++ b/drivers/reset/reset-cs7542.c
+@@ -78,6 +78,17 @@ static int cs7542_reset_status(struct re
+ 	return regmap_test_bits(rst->map, CS7542_GLOBAL_RESET, cs7542_reset_masks[id]);
+ }
+ 
++static int cs7542_reset_xlate(struct reset_controller_dev *rcdev,
++			      const struct of_phandle_args *spec)
++{
++	unsigned int id = spec->args[0];
++
++	if (id >= rcdev->nr_resets || !cs7542_reset_masks[id])
++		return -EINVAL;
++
++	return id;
++}
++
+ static const struct reset_control_ops cs7542_reset_ops = {
+ 	.assert = cs7542_reset_assert,
+ 	.deassert = cs7542_reset_deassert,
+@@ -142,6 +153,10 @@ static int cs7542_reset_probe(struct pla
+ 	struct cs7542_reset *rst;
+ 	int ret;
+ 
++	/* Clock-only descriptions also use this syscon. */
++	if (!of_property_present(dev->of_node, "#reset-cells"))
++		return 0;
++
+ 	rst = devm_kzalloc(dev, sizeof(*rst), GFP_KERNEL);
+ 	if (!rst)
+ 		return -ENOMEM;
+@@ -155,6 +170,8 @@ static int cs7542_reset_probe(struct pla
+ 	rst->rcdev.of_node = dev->of_node;
+ 	rst->rcdev.ops = &cs7542_reset_ops;
+ 	rst->rcdev.nr_resets = ARRAY_SIZE(cs7542_reset_masks);
++	rst->rcdev.of_reset_n_cells = 1;
++	rst->rcdev.of_xlate = cs7542_reset_xlate;
+ 
+ 	ret = devm_reset_controller_register(dev, &rst->rcdev);
+ 	if (ret)
+@@ -189,5 +206,6 @@ static struct platform_driver cs7542_res
+ };
+ module_platform_driver(cs7542_reset_driver);
+ 
++MODULE_AUTHOR("Fil Dunsky <filipp.dunsky@gmail.com>");
+ MODULE_DESCRIPTION("Cortina Systems CS7542 global reset controller");
+ MODULE_LICENSE("GPL");

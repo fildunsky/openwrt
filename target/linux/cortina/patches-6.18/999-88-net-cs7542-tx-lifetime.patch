@@ -1,0 +1,175 @@
+From bdb954dbbeafe6a45d25934522acb450f24b9254 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 05:35:23 +0300
+Subject: [PATCH] net: cortina: finish per-port TX before accepting new frames
+
+Orphan user-backed fragments before mapping them. During final
+cleanup unmap every segment before releasing any skb, including
+a packet crossing the end of the ring.
+
+Count pending frames on each port. A late completion after close
+must retire before reopening that port. Reserve room for an
+in-flight transmission on each port sharing the ring.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 50 +++++++++++++++---------
+ 1 file changed, 31 insertions(+), 19 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -45,6 +45,8 @@
+ #define CS_NE_TX_DESC_ORDER		10
+ #define CS_NE_TX_DESC_NUM		BIT(CS_NE_TX_DESC_ORDER)
+ #define CS_NE_TX_MAX_FRAGS		16
++/* Each running port can already have one xmit in flight. */
++#define CS_NE_TX_WAKE_THRESH		(CS_NE_PORTS * (CS_NE_TX_MAX_FRAGS + 1) + 1)
+ #define CS_NE_TX_TIMER_US		200
+ #define CS_NE_TX_STOP_TIMER_US		100000
+ #define CS_NE_TX_REAP_THRESH		(CS_NE_TX_DESC_NUM / 4)
+@@ -241,8 +243,6 @@ struct cs_ne_txq {
+ 	struct cs_ne_tx_buf bufs[CS_NE_TX_DESC_NUM];
+ 	u16 head;
+ 	u16 tail;
+-	/* Monotonic descriptor count, including wraps of the shared ring. */
+-	u32 retired;
+ 	/* Serializes shared TX ring ownership and all port queue state. */
+ 	spinlock_t lock;
+ 	struct hrtimer timer;
+@@ -285,6 +285,8 @@ struct cs_ne_port {
+ 	 * netif_running() is already true while ndo_open() can still fail.
+ 	 */
+ 	bool opened;
++	/* Frames still owned by the shared TX ring, updated under txq.lock. */
++	u32 tx_pending;
+ 	bool registered;
+ };
+ 
+@@ -992,10 +994,13 @@ static void cs_ne_tx_consume(struct sk_b
+ 		dev_consume_skb_any(skb);
+ }
+ 
+-static void cs_ne_tx_submit(struct cs_ne *ne, u16 head)
++static void cs_ne_tx_submit(struct cs_ne_port *port, u16 head)
+ {
++	struct cs_ne *ne = port->ne;
+ 	struct cs_ne_txq *txq = &ne->txq;
+ 
++	WRITE_ONCE(port->tx_pending, port->tx_pending + 1);
++
+ 	if (txq->head == txq->tail)
+ 		txq->last_progress = jiffies;
+ 	WRITE_ONCE(txq->head, head);
+@@ -1030,9 +1035,11 @@ static void cs_ne_tx_complete(struct cs_
+ 			buf->len = 0;
+ 		}
+ 		if (buf->skb) {
++			struct cs_ne_port *port = ne->ports[buf->port];
++
++			WRITE_ONCE(port->tx_pending, port->tx_pending - 1);
+ 			if (buf->packet_len)
+-				dev_sw_netstats_tx_add(ne->ports[buf->port]->ndev, 1,
+-						       buf->packet_len);
++				dev_sw_netstats_tx_add(port->ndev, 1, buf->packet_len);
+ 			__skb_queue_tail(completed, buf->skb);
+ 			buf->skb = NULL;
+ 		}
+@@ -1042,11 +1049,10 @@ static void cs_ne_tx_complete(struct cs_
+ 		txq->last_progress = jiffies;
+ 		txq->stalled = false;
+ 		WRITE_ONCE(txq->tail, tail);
+-		WRITE_ONCE(txq->retired, txq->retired + count);
+ 	}
+ 	if (txq->stopping)
+ 		return;
+-	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
++	if (cs_ne_tx_free(txq) < CS_NE_TX_WAKE_THRESH)
+ 		return;
+ 	for (i = 0; i < CS_NE_PORTS; i++)
+ 		if (ne->ports[i] && READ_ONCE(ne->ports[i]->opened) &&
+@@ -1504,6 +1510,10 @@ static netdev_tx_t cs_ne_start_xmit(stru
+ 	if (unlikely(skb->len > CS_NE_MAX_PKT_LEN))
+ 		goto drop;
+ 
++	/* A timestamp clone can replace user-backed fragments. */
++	if (skb_orphan_frags(skb, GFP_ATOMIC))
++		goto drop;
++
+ 	total = skb->len;
+ 	if (cs_ne_can_scatter(skb)) {
+ 		nfrags = skb_shinfo(skb)->nr_frags;
+@@ -1548,9 +1558,9 @@ static netdev_tx_t cs_ne_start_xmit(stru
+ 	}
+ 	skb_tx_timestamp(skb);
+ 	dma_wmb();
+-	cs_ne_tx_submit(ne, head);
++	cs_ne_tx_submit(port, head);
+ 
+-	if (cs_ne_tx_free(txq) < CS_NE_TX_MAX_FRAGS + 2)
++	if (cs_ne_tx_free(txq) < CS_NE_TX_WAKE_THRESH)
+ 		cs_ne_tx_stop_all(ne);
+ 	cs_ne_tx_arm_timer(txq);
+ 	spin_unlock(&txq->lock);
+@@ -1719,6 +1729,9 @@ static int cs_ne_open(struct net_device
+ 		return -ENODEV;
+ 	if (READ_ONCE(ne->txq.fault))
+ 		return -EIO;
++	/* Late completions from a timed-out close are reaped by the timer. */
++	if (READ_ONCE(port->tx_pending))
++		return -EBUSY;
+ 	/* Open does not reset XRAM or rebuild the DMA buffer pools. */
+ 	if (READ_ONCE(port->rx_fault))
+ 		return -EIO;
+@@ -1757,7 +1770,7 @@ static int cs_ne_open(struct net_device
+ 	ne->txq.stopping = false;
+ 	cs_ne_tx_arm_timer(&ne->txq);
+ 	/* A concurrent TX fault must be able to stop this queue permanently. */
+-	if (cs_ne_tx_free(&ne->txq) >= CS_NE_TX_MAX_FRAGS + 2)
++	if (cs_ne_tx_free(&ne->txq) >= CS_NE_TX_WAKE_THRESH)
+ 		netif_start_queue(ndev);
+ 	else
+ 		netif_stop_queue(ndev);
+@@ -1798,7 +1811,7 @@ static int cs_ne_stop(struct net_device
+ 	struct cs_ne_port *port = netdev_priv(ndev);
+ 	struct cs_ne *ne = port->ne;
+ 	struct cs_ne_txq *txq = &ne->txq;
+-	u32 retired, start, pending;
++	u32 pending;
+ 	bool last = true;
+ 	int i, ret;
+ 
+@@ -1810,20 +1823,15 @@ static int cs_ne_stop(struct net_device
+ 			last = false;
+ 	if (last)
+ 		txq->stopping = true;
+-	/* Closing the port under the TX lock excludes further submissions. */
+-	start = txq->retired;
+-	pending = (txq->head - txq->tail) & (CS_NE_TX_DESC_NUM - 1);
+ 	spin_unlock_bh(&txq->lock);
+ 	netif_tx_disable(ndev);
+ 
+-	/* Other ports may advance RPTR past our snapshot and wrap the ring.
+-	 * Wait only for the descriptors queued when this port stopped.
+-	 */
++	/* Other ports may keep producing and wrap the ring while we wait. */
+ 	if (last)
+ 		ret = cs_ne_wait_tx(ne, 0, txq->head);
+ 	else
+-		ret = read_poll_timeout(READ_ONCE, retired, retired - start >= pending,
+-					20, CS_NE_DRAIN_TIMEOUT_US, false, txq->retired);
++		ret = read_poll_timeout(READ_ONCE, pending, !pending, 20,
++					CS_NE_DRAIN_TIMEOUT_US, false, port->tx_pending);
+ 	if (ret)
+ 		netdev_warn(ndev, "TX still pending on close\n");
+ 	phylink_stop(port->phylink);
+@@ -2177,6 +2185,10 @@ static void cs_ne_hw_cleanup(void *data)
+ 			cs_ne_tx_unmap(ne, buf);
+ 			buf->len = 0;
+ 		}
++	}
++	/* A wrapped packet can have its final descriptor at index zero. */
++	for (i = 0; i < CS_NE_TX_DESC_NUM; i++) {
++		buf = &txq->bufs[i];
+ 		if (buf->skb) {
+ 			dev_kfree_skb_any(buf->skb);
+ 			buf->skb = NULL;

@@ -1,0 +1,93 @@
+From 0dd3321ac967ca09aaf8aaa708c6abaab2a5e76c Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 05:55:12 +0300
+Subject: [PATCH] net: mdio: cs75xx: wait for firmware on invalid MDC settings
+
+Install the drain action with the firmware divider before
+validating a requested frequency. A rejected setting must
+not drop the APB clock during a manual frame.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/mdio/mdio-cs75xx.c | 33 ++++++++++++++++++++++-----------
+ 1 file changed, 22 insertions(+), 11 deletions(-)
+
+--- a/drivers/net/mdio/mdio-cs75xx.c
++++ b/drivers/net/mdio/mdio-cs75xx.c
+@@ -46,6 +46,13 @@ static u64 cs75xx_mdio_frame_us(struct c
+ 				  USEC_PER_SEC, priv->apb_rate);
+ }
+ 
++static u32 cs75xx_mdio_timeout_us(struct cs75xx_mdio *priv, u32 divider)
++{
++	u64 frame = cs75xx_mdio_frame_us(priv, divider ?: U16_MAX + 1U);
++
++	return max_t(u64, CS75XX_MDIO_TIMEOUT_US, 2 * frame);
++}
++
+ /* START remains set while a manual frame is on the wire, including
+  * after a software timeout. Do not clear DONE or replace the address
+  * until the previous command has finished.
+@@ -71,7 +78,7 @@ static int cs75xx_mdio_configure(struct
+ 		return -EOPNOTSUPP;
+ 
+ 	/* A frame started by firmware may run at a much lower MDC rate. */
+-	timeout_us = 2 * cs75xx_mdio_frame_us(priv, previous ?: U16_MAX + 1U);
++	timeout_us = cs75xx_mdio_timeout_us(priv, previous);
+ 	ret = cs75xx_mdio_wait_idle(priv, max(timeout_us, priv->timeout_us));
+ 	if (ret)
+ 		return ret;
+@@ -168,7 +175,7 @@ static int cs75xx_mdio_probe(struct plat
+ 	struct mii_bus *bus;
+ 	struct clk *clk;
+ 	u64 divider;
+-	u32 freq;
++	u32 cfg, freq;
+ 	int ret;
+ 
+ 	bus = devm_mdiobus_alloc_size(dev, sizeof(*priv));
+@@ -192,7 +199,18 @@ static int cs75xx_mdio_probe(struct plat
+ 	    cs75xx_mdio_frame_us(priv, U16_MAX + 1U) > UINT_MAX / 2)
+ 		return dev_err_probe(dev, -EINVAL, "invalid APB clock rate\n");
+ 
+-	divider = FIELD_GET(MDIO_CFG_DIVIDER, readl(priv->base + PER_MDIO_CFG));
++	cfg = readl(priv->base + PER_MDIO_CFG);
++	if (!(cfg & MDIO_CFG_MANUAL))
++		return dev_err_probe(dev, -EOPNOTSUPP, "MDIO not in manual mode\n");
++
++	/* Even a rejected MDC setting must drain an inherited frame. */
++	divider = FIELD_GET(MDIO_CFG_DIVIDER, cfg);
++	priv->timeout_us = cs75xx_mdio_timeout_us(priv, divider);
++	bus->parent = dev;
++	ret = devm_add_action_or_reset(dev, cs75xx_mdio_drain, bus);
++	if (ret)
++		return ret;
++
+ 	if (device_property_present(dev, "clock-frequency")) {
+ 		ret = device_property_read_u32(dev, "clock-frequency", &freq);
+ 		if (ret || !freq)
+@@ -206,8 +224,7 @@ static int cs75xx_mdio_probe(struct plat
+ 		return dev_err_probe(dev, -ERANGE, "MDC clock rate too low\n");
+ 
+ 	priv->divider = divider;
+-	priv->timeout_us = max_t(u64, CS75XX_MDIO_TIMEOUT_US,
+-				 2 * cs75xx_mdio_frame_us(priv, divider));
++	priv->timeout_us = cs75xx_mdio_timeout_us(priv, divider);
+ 	ret = cs75xx_mdio_configure(priv);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to configure manual MDIO mode\n");
+@@ -216,14 +233,8 @@ static int cs75xx_mdio_probe(struct plat
+ 	bus->name = "cs75xx-mdio";
+ 	bus->read = cs75xx_mdio_read;
+ 	bus->write = cs75xx_mdio_write;
+-	bus->parent = dev;
+ 	snprintf(bus->id, MII_BUS_ID_SIZE, "%s", dev_name(dev));
+ 
+-	/* Drain after bus unregister and before dropping the APB clock. */
+-	ret = devm_add_action_or_reset(dev, cs75xx_mdio_drain, bus);
+-	if (ret)
+-		return ret;
+-
+ 	return devm_of_mdiobus_register(dev, bus, dev->of_node);
+ }
+ 

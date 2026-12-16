@@ -1,0 +1,60 @@
+From 57034248f18c96b13b1215f7102770a10a786a16 Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Wed, 16 Dec 2026 08:01:37 +0300
+Subject: [PATCH] mtd: rawnand: cs752x: correct data while holding the I/O lock
+
+Consume the correction registers before another operation can
+reset the ECC engine. Return the bitflip count from read_page
+and keep the controller operation result zero on success.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/mtd/nand/raw/cs752x_nand.c | 18 +++++++++++-------
+ 1 file changed, 11 insertions(+), 7 deletions(-)
+
+--- a/drivers/mtd/nand/raw/cs752x_nand.c
++++ b/drivers/mtd/nand/raw/cs752x_nand.c
+@@ -102,6 +102,7 @@ struct cs752x_nand_host {
+ 	void __iomem		*iobase_fl;
+ 	u32			original_flash_type;
+ 	u8			cs;
++	int			bitflips;
+ 	bool			use_hwecc;
+ 	bool			scanned;
+ 	bool			detached;
+@@ -399,9 +400,16 @@ static int cs752x_nand_hwecc_op(struct c
+ 		ret = cs752x_nand_wait_ready(h, p->waitrdy_timeout_ms);
+ 	if (p->delay_ns)
+ 		ndelay(p->delay_ns);
++	if (!ret && !write) {
++		/* Consume the live correction registers before dropping io_lock. */
++		ret = hamming_correct(h, p->data->ctx.data.buf.in, p->address >> 16);
++		if (ret >= 0) {
++			h->bitflips = ret;
++			return 0;
++		}
++	}
+ 	if (ret)
+ 		cs752x_nand_reset_fsm(h);
+-	/* Read ECC registers remain live until the caller corrects the data. */
+ 	return ret;
+ }
+ 
+@@ -627,15 +635,11 @@ static int cs752x_nand_read_page_hwecc(s
+ 	struct mtd_info *mtd = nand_to_mtd(chip);
+ 	int ret;
+ 
++	h->bitflips = 0;
+ 	h->use_hwecc = true;
+ 	ret = nand_read_page_op(chip, page, 0, buf, mtd->writesize);
+ 	h->use_hwecc = false;
+-	if (ret)
+-		return ret;
+-	ret = hamming_correct(h, buf, page);
+-	if (ret == -ETIMEDOUT)
+-		cs752x_nand_reset_fsm(h);
+-	return ret;
++	return ret ?: h->bitflips;
+ }
+ 
+ static int cs752x_nand_write_page_hwecc(struct nand_chip *chip, const u8 *buf,

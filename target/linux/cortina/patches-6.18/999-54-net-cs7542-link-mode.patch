@@ -1,0 +1,122 @@
+From dd9a4ed77be14577804ad13aa9630024438b65cf Mon Sep 17 00:00:00 2001
+From: Fil Dunsky <filipp.dunsky@gmail.com>
+Date: Tue, 15 Dec 2026 16:42:53 +0300
+Subject: [PATCH] net: cortina: limit the RGMII modes passed to phylink
+
+Use phylink_limit_mac_speed() and reject fixed configurations
+the MAC cannot drive. Require either a PHY handle or a fixed
+link. This controller has no PCS for in-band RGMII status.
+Reject writes to an absent external PHY while the port is down.
+
+Signed-off-by: Fil Dunsky <filipp.dunsky@gmail.com>
+---
+ drivers/net/ethernet/cortina/cs752x_ne.c | 72 ++++++++++++++++++------
+ 1 file changed, 54 insertions(+), 18 deletions(-)
+
+--- a/drivers/net/ethernet/cortina/cs752x_ne.c
++++ b/drivers/net/ethernet/cortina/cs752x_ne.c
+@@ -1562,20 +1562,56 @@ static void cs_ne_port_hw_init(struct cs
+ 	       NI_MAC_RX_FLOW_DISABLE | NI_MAC_TX_FLOW_DISABLE);
+ }
+ 
+-static bool cs_ne_fixed_rx_pause(struct device_node *np)
++static int cs_ne_link_caps(struct cs_ne_port *port, struct device_node *np)
+ {
+-	struct device_node *fixed_link __free(device_node) =
+-		of_get_child_by_name(np, "fixed-link");
+-	u32 cells[5];
+-
+-	if (fixed_link)
+-		return of_property_read_bool(fixed_link, "full-duplex") &&
+-		       of_property_read_bool(fixed_link, "asym-pause") &&
+-		       !of_property_read_bool(fixed_link, "pause");
+-
+-	return of_property_count_u32_elems(np, "fixed-link") == ARRAY_SIZE(cells) &&
+-	       !of_property_read_u32_array(np, "fixed-link", cells, ARRAY_SIZE(cells)) &&
+-	       cells[1] && cells[4] && !cells[3];
++	struct device_node *fixed __free(device_node) = of_get_child_by_name(np, "fixed-link");
++	struct phylink_config *config = &port->phylink_config;
++	u32 cells[5], speed, limit = SPEED_1000;
++	bool full, pause, asym;
++
++	/* The RGMII MAC has no PCS to report in-band status. */
++	if (of_property_present(np, "managed") &&
++	    of_property_match_string(np, "managed", "auto") != 0)
++		return -EINVAL;
++
++	if (of_property_present(np, "max-speed") &&
++	    (of_property_read_u32(np, "max-speed", &limit) ||
++	     (limit != SPEED_10 && limit != SPEED_100 && limit != SPEED_1000)))
++		return -EINVAL;
++
++	config->mac_capabilities = MAC_10 | MAC_100 | MAC_1000FD;
++	phylink_limit_mac_speed(config, limit);
++	if (of_property_present(np, "phy-handle"))
++		return fixed || of_property_present(np, "fixed-link") ? -EINVAL : 0;
++
++	if (fixed) {
++		if (of_property_read_u32(fixed, "speed", &speed))
++			return -EINVAL;
++		full = of_property_read_bool(fixed, "full-duplex");
++		pause = of_property_read_bool(fixed, "pause");
++		asym = of_property_read_bool(fixed, "asym-pause");
++	} else {
++		/* Legacy fixed-link cells are id, duplex, speed and pause flags. */
++		if (of_property_count_u32_elems(np, "fixed-link") != ARRAY_SIZE(cells) ||
++		    of_property_read_u32_array(np, "fixed-link", cells, ARRAY_SIZE(cells)))
++			return -EINVAL;
++		full = cells[1];
++		speed = cells[2];
++		pause = cells[3];
++		asym = cells[4];
++	}
++
++	if (speed > limit || (speed != SPEED_10 && speed != SPEED_100 &&
++			      !(speed == SPEED_1000 && full)))
++		return -EINVAL;
++
++	/* Generated PAUSE frames would share a source address prefix.
++	 * An asymmetric-only fixed partner permits RX but never TX.
++	 */
++	if (full && asym && !pause)
++		config->mac_capabilities |= MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
++
++	return 0;
+ }
+ 
+ static void cs_ne_mac_config(struct phylink_config *config, unsigned int mode,
+@@ -1786,6 +1822,10 @@ static int cs_ne_set_link_ksettings(stru
+ {
+ 	struct cs_ne_port *port = netdev_priv(ndev);
+ 
++	/* An external PHY is attached only between open and stop. */
++	if (!netif_running(ndev) && of_property_present(port->np, "phy-handle"))
++		return -ENETDOWN;
++
+ 	return phylink_ethtool_ksettings_set(port->phylink, cmd);
+ }
+ 
+@@ -1896,6 +1936,9 @@ static int cs_ne_probe_port(struct cs_ne
+ 	ret = of_get_phy_mode(np, &port->interface);
+ 	if (ret)
+ 		return ret;
++	ret = cs_ne_link_caps(port, np);
++	if (ret)
++		return dev_err_probe(dev, ret, "%pOF: unsupported RGMII link\n", np);
+ 
+ 	eth_hw_addr_set(ndev, ne->addresses[id]);
+ 	if (ne->random_addresses & BIT(id))
+@@ -1921,13 +1964,6 @@ static int cs_ne_probe_port(struct cs_ne
+ 
+ 	port->phylink_config.dev = &ndev->dev;
+ 	port->phylink_config.type = PHYLINK_NETDEV;
+-	port->phylink_config.mac_capabilities = MAC_10 | MAC_100 | MAC_1000FD;
+-	/* Generated PAUSE frames would share a source address prefix.
+-	 * Only advertise PAUSE to a fixed asymmetric-only partner, where
+-	 * phylink can resolve RX but never TX. Keep PHY links unchanged.
+-	 */
+-	if (cs_ne_fixed_rx_pause(np))
+-		port->phylink_config.mac_capabilities |= MAC_SYM_PAUSE | MAC_ASYM_PAUSE;
+ 	phy_interface_set_rgmii(port->phylink_config.supported_interfaces);
+ 	port->phylink = phylink_create(&port->phylink_config,
+ 				       of_fwnode_handle(np), port->interface,
